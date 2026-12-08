@@ -35,6 +35,7 @@ pub struct ChannelInfo {
     pub category: Option<String>,
     pub viewers: Option<u64>,
     pub started_at_unix: Option<u64>,
+    pub thumbnail_url: Option<String>,
     pub chatroom_id: Option<u64>,
     pub playback_url: Option<String>,
 }
@@ -75,6 +76,7 @@ impl KickClient {
                 category: None,
                 viewers: None,
                 started_at_unix: None,
+                thumbnail_url: None,
                 chatroom_id: None,
                 playback_url: Some(trimmed.to_string()),
             });
@@ -119,6 +121,98 @@ impl KickClient {
             });
         }
         Ok(qualities)
+    }
+
+    /// Fetches all followed channel slugs using a one-time Kick browser `session_token`.
+    /// Uses system `curl` with `CREATE_NO_WINDOW` to pass Cloudflare cleanly.
+    pub async fn fetch_followed_channels(&self, raw_token: &str) -> Result<Vec<String>, KickError> {
+        let token = raw_token
+            .trim()
+            .trim_start_matches("Bearer ")
+            .replace("%7C", "|")
+            .replace("%7c", "|");
+        if token.is_empty() {
+            return Err(KickError::InvalidChannel("session_token vacío".into()));
+        }
+
+        let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+        let mut slugs: Vec<String> = Vec::new();
+        let mut cursor: Option<u64> = None;
+
+        for _ in 0..12 {
+            let url = match cursor {
+                Some(c) => format!("https://kick.com/api/v2/channels/followed?cursor={c}"),
+                None => "https://kick.com/api/v2/channels/followed".to_string(),
+            };
+
+            let mut cmd = Command::new(curl_bin);
+            cmd.args([
+                "-sS",
+                "--max-time",
+                "10",
+                "-H",
+                "Accept: application/json",
+                "-H",
+                &format!("Authorization: Bearer {token}"),
+                "-H",
+                &format!("Cookie: session_token={token}"),
+                "-A",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                &url,
+            ]);
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+            let output = cmd
+                .output()
+                .await
+                .map_err(|e| KickError::CloudflareBlocked(format!("curl failed: {e}")))?;
+
+            if !output.status.success() || output.stdout.is_empty() {
+                return Err(KickError::CloudflareBlocked(
+                    "Kick no respondió al pedir seguidos (revisá el session_token).".into(),
+                ));
+            }
+
+            let val: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|_| {
+                KickError::Parse(
+                    "Respuesta inválida de Kick (el session_token puede estar vencido).".into(),
+                )
+            })?;
+
+            if let Some(msg) = val.get("message").and_then(|v| v.as_str())
+                && msg.to_ascii_lowercase().contains("unauthenticated")
+            {
+                return Err(KickError::Parse(
+                    "session_token inválido o vencido (Unauthenticated).".into(),
+                ));
+            }
+
+            let Some(arr) = val.get("channels").and_then(|v| v.as_array()) else {
+                break;
+            };
+
+            for item in arr {
+                let maybe_slug = item
+                    .get("channel_slug")
+                    .or_else(|| item.get("slug"))
+                    .and_then(|v| v.as_str());
+                if let Some(s) = maybe_slug
+                    && let Ok(clean) = normalize_slug(s)
+                    && !slugs.contains(&clean)
+                {
+                    slugs.push(clean);
+                }
+            }
+
+            let next = val.get("nextCursor").and_then(|v| v.as_u64());
+            match next {
+                Some(n) if n > 0 && Some(n) != cursor => cursor = Some(n),
+                _ => break,
+            }
+        }
+
+        Ok(slugs)
     }
 
     async fn fetch_v2_api(&self, slug: &str) -> Result<ChannelInfo, KickError> {
@@ -250,6 +344,10 @@ impl KickClient {
                 .map(ToString::to_string),
             viewers: json.get("concurrent_view_count").and_then(|v| v.as_u64()),
             started_at_unix: json.get("release_timestamp").and_then(|v| v.as_u64()),
+            thumbnail_url: json
+                .get("thumbnail")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
             chatroom_id: None,
             playback_url,
         })
@@ -302,6 +400,22 @@ fn map_v2_channel(slug: &str, raw: KickV2Channel) -> ChannelInfo {
             .and_then(parse_utc_timestamp)
     });
 
+    let thumbnail_url = raw
+        .livestream
+        .as_ref()
+        .and_then(|ls| ls.thumbnail.as_ref())
+        .and_then(|t| t.url.clone())
+        .or_else(|| {
+            if is_live {
+                raw.id.map(|id| {
+                    format!("https://web.kick.com/api/v1/channels/{id}/thumbnail.jpeg?height=360")
+                })
+            } else {
+                None
+            }
+        })
+        .or_else(|| raw.banner_image.and_then(|b| b.url));
+
     ChannelInfo {
         slug: raw.slug.unwrap_or_else(|| slug.to_string()),
         username: raw
@@ -315,6 +429,7 @@ fn map_v2_channel(slug: &str, raw: KickV2Channel) -> ChannelInfo {
         category,
         viewers: raw.livestream.as_ref().and_then(|ls| ls.viewer_count),
         started_at_unix,
+        thumbnail_url,
         chatroom_id: raw.chatroom.and_then(|c| c.id),
         playback_url: raw.playback_url,
     }
@@ -359,9 +474,15 @@ struct KickV2Channel {
     slug: Option<String>,
     user_id: Option<u64>,
     playback_url: Option<String>,
+    banner_image: Option<KickImageRef>,
     user: Option<KickUser>,
     chatroom: Option<KickChatroom>,
     livestream: Option<KickLivestream>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KickImageRef {
+    url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -381,6 +502,7 @@ struct KickLivestream {
     viewer_count: Option<u64>,
     start_time: Option<String>,
     created_at: Option<String>,
+    thumbnail: Option<KickImageRef>,
     categories: Option<Vec<KickCategory>>,
 }
 

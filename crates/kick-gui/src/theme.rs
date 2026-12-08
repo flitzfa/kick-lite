@@ -263,6 +263,25 @@ pub fn danger_button(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// Subtle remove button (`x`) that stays muted until hovered, avoiding visual noise.
+pub fn ghost_danger_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let (bg, border, text_col) = match status {
+        button::Status::Hovered => (BG_VOID, SPECTRAL_RED, SPECTRAL_RED),
+        button::Status::Pressed => (SPECTRAL_RED, SPECTRAL_RED, BG_VOID),
+        _ => (BG_PANEL, BORDER_HAIRLINE, TEXT_MUTED),
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: text_col,
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
 pub fn hud_input(_theme: &Theme, status: text_input::Status) -> text_input::Style {
     let (bg, border_color) = match status {
         text_input::Status::Focused => (BG_VOID, SPECTRAL_CYAN),

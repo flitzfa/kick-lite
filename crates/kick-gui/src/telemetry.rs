@@ -87,8 +87,8 @@ impl<Message> canvas::Program<Message> for ScopeCanvas {
         });
         frame.stroke(&crosshairs, dash_stroke);
 
-        // 4. Concentric circular scientific reticles
-        let r_outer = (w.min(h) * 0.34).clamp(64.0, 190.0);
+        // 4. Concentric circular scientific reticles (scales cleanly for both banner & full stage)
+        let r_outer = (w.min(h) * 0.40).clamp(30.0, 170.0);
         let r_inner = r_outer * 0.62;
         frame.stroke(
             &Path::circle(Point::new(cx, cy), r_outer),
@@ -103,12 +103,12 @@ impl<Message> canvas::Program<Message> for ScopeCanvas {
         let angle_b = -t * 0.42 + 1.8;
         let p_a = Point::new(cx + r_outer * angle_a.cos(), cy + r_outer * angle_a.sin());
         let p_b = Point::new(cx + r_inner * angle_b.cos(), cy + r_inner * angle_b.sin());
-        frame.fill(&Path::circle(p_a, 3.0), theme::SPECTRAL_CYAN);
-        frame.fill(&Path::circle(p_b, 2.5), theme::SPECTRAL_GREEN);
+        frame.fill(&Path::circle(p_a, 2.5), theme::SPECTRAL_CYAN);
+        frame.fill(&Path::circle(p_b, 2.0), theme::SPECTRAL_GREEN);
 
         // 5. Multi-layer spectral harmonic waveforms across viewport
-        let amp_scale = if self.audio_active { 1.35 } else { 0.85 };
-        let base_amp = (h * 0.11).clamp(18.0, 56.0) * amp_scale;
+        let amp_scale = if self.audio_active { 1.35 } else { 0.95 };
+        let base_amp = (h * 0.24).clamp(16.0, 48.0) * amp_scale;
 
         let layers: &[(Color, f32, f32, f32, f32)] = &[
             (Color { a: 0.45, ..theme::SPECTRAL_COBALT }, 1.15, 0.9, 1.4, 1.0),
@@ -117,7 +117,7 @@ impl<Message> canvas::Program<Message> for ScopeCanvas {
             (Color { a: 0.92, ..theme::SPECTRAL_CYAN }, 1.45, 2.0, 2.1, 1.5),
         ];
 
-        let step = 6.0_f32;
+        let step = 8.0_f32;
         for &(color, freq, speed, phase, stroke_w) in layers {
             let path = Path::new(|b| {
                 let mut px = 16.0;

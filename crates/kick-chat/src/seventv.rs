@@ -8,18 +8,25 @@ use tracing::debug;
 pub struct EmoteInfo {
     pub key: String,
     pub name: String,
+    pub insert_text: String,
     pub url: String,
     pub animated: bool,
+    pub is_kick_native: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct EmoteSet {
     by_name: HashMap<String, EmoteInfo>,
+    kick_native: Vec<EmoteInfo>,
 }
 
 impl EmoteSet {
     pub fn len(&self) -> usize {
         self.by_name.len()
+    }
+
+    pub fn kick_len(&self) -> usize {
+        self.kick_native.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -28,6 +35,84 @@ impl EmoteSet {
 
     pub fn get(&self, name: &str) -> Option<&EmoteInfo> {
         self.by_name.get(name)
+    }
+
+    /// Returns a page of 7TV emotes filtered by query, plus total matching count.
+    pub fn list_7tv_page(
+        &self,
+        query: &str,
+        page: usize,
+        page_size: usize,
+    ) -> (Vec<EmoteInfo>, usize) {
+        let q = query.trim().to_ascii_lowercase();
+        let mut items: Vec<EmoteInfo> = self
+            .by_name
+            .values()
+            .filter(|e| q.is_empty() || e.name.to_ascii_lowercase().contains(&q))
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        let total = items.len();
+        let start = page.saturating_mul(page_size).min(total);
+        let end = (start + page_size).min(total);
+        (items[start..end].to_vec(), total)
+    }
+
+    /// Returns a page of native Kick emotes filtered by query, plus total matching count.
+    pub fn list_kick_page(
+        &self,
+        query: &str,
+        page: usize,
+        page_size: usize,
+    ) -> (Vec<EmoteInfo>, usize) {
+        let q = query.trim().to_ascii_lowercase();
+        let items: Vec<EmoteInfo> = self
+            .kick_native
+            .iter()
+            .filter(|e| q.is_empty() || e.name.to_ascii_lowercase().contains(&q))
+            .cloned()
+            .collect();
+        let total = items.len();
+        let start = page.saturating_mul(page_size).min(total);
+        let end = (start + page_size).min(total);
+        (items[start..end].to_vec(), total)
+    }
+
+    /// Finds a native Kick emote by `:Name:` shortcode (case-insensitive).
+    pub fn get_kick_shortcode(&self, token: &str) -> Option<&EmoteInfo> {
+        let name = token.strip_prefix(':')?.strip_suffix(':')?;
+        if name.is_empty() {
+            return None;
+        }
+        self.kick_native
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Expands clean `:EmoteName:` shortcodes into Kick's wire format `[emote:ID:EmoteName]`
+    /// right before sending a message to Kick's official chat API.
+    pub fn expand_for_kick_send(&self, input: &str) -> String {
+        let mut out = String::with_capacity(input.len() + 16);
+        for (idx, token) in input.split_whitespace().enumerate() {
+            if idx > 0 {
+                out.push(' ');
+            }
+            if let Some(emote) = self.get_kick_shortcode(token)
+                && let Some(id) = emote.key.strip_prefix("kick:")
+            {
+                out.push_str(&format!("[emote:{id}:{}]", emote.name));
+            } else {
+                out.push_str(token);
+            }
+        }
+        out
+    }
+
+    /// Fetches 7TV global + channel emotes and native Kick channel + global emotes.
+    pub async fn fetch_for_channel(slug: &str, kick_user_id: Option<u64>) -> Self {
+        let mut set = Self::fetch_for_kick_user(kick_user_id).await;
+        set.kick_native = fetch_kick_native_emotes(slug).await;
+        set
     }
 
     /// Fetches 7TV global emotes and (if available) Kick channel emotes.
@@ -91,9 +176,11 @@ impl EmoteSet {
                 emote.name.clone(),
                 EmoteInfo {
                     key,
+                    insert_text: emote.name.clone(),
                     name: emote.name,
                     url: full_url,
                     animated: animated && is_gif,
+                    is_kick_native: false,
                 },
             );
         }
@@ -129,31 +216,59 @@ pub enum ChatSegment {
     },
 }
 
-/// Splits a Kick chat message into plain text runs, native Kick emotes `[emote:ID:NAME]`, and 7TV emotes.
+/// Splits a Kick chat message into plain text runs, native Kick emotes `[emote:ID:NAME]`
+/// (even when glued together without spaces), and 7TV emotes.
 pub fn parse_message_segments(content: &str, emotes: &EmoteSet) -> Vec<ChatSegment> {
     let cleaned = sanitize_chat_text(content);
     let mut segments: Vec<ChatSegment> = Vec::new();
     let mut text_buf = String::new();
+    let mut rest = cleaned.as_str();
 
-    for token in cleaned.split_whitespace() {
-        // Native Kick emote format: [emote:37226:KEKW]
-        if let Some(inner) = token.strip_prefix("[emote:").and_then(|s| s.strip_suffix(']'))
-            && let Some((id, name)) = inner.split_once(':')
-            && !id.is_empty()
-        {
-            flush_text(&mut segments, &mut text_buf);
-            segments.push(ChatSegment::Emote {
-                key: format!("kick:{id}"),
-                name: name.to_string(),
-                url: format!("https://files.kick.com/emotes/{id}/fullsize"),
-                animated: false,
-            });
-            continue;
+    while !rest.is_empty() {
+        if let Some(start) = rest.find("[emote:") {
+            let before = &rest[..start];
+            push_text_and_7tv(before, emotes, &mut segments, &mut text_buf);
+
+            let after_prefix = &rest[start + "[emote:".len()..];
+            if let Some(end) = after_prefix.find(']') {
+                let inner = &after_prefix[..end];
+                if let Some((id, name)) = inner.split_once(':')
+                    && !id.is_empty()
+                    && id.chars().all(|c| c.is_ascii_digit())
+                {
+                    flush_text(&mut segments, &mut text_buf);
+                    segments.push(ChatSegment::Emote {
+                        key: format!("kick:{id}"),
+                        name: name.to_string(),
+                        url: format!("https://files.kick.com/emotes/{id}/fullsize"),
+                        animated: true,
+                    });
+                    rest = &after_prefix[end + 1..];
+                    continue;
+                }
+            }
+            // Malformed `[emote:` — treat `[emote:` as plain text and advance.
+            push_text_and_7tv("[emote:", emotes, &mut segments, &mut text_buf);
+            rest = after_prefix;
+        } else {
+            push_text_and_7tv(rest, emotes, &mut segments, &mut text_buf);
+            break;
         }
+    }
 
-        // 7TV emote match by exact token name
-        if let Some(emote) = emotes.get(token) {
-            flush_text(&mut segments, &mut text_buf);
+    flush_text(&mut segments, &mut text_buf);
+    segments
+}
+
+fn push_text_and_7tv(
+    chunk: &str,
+    emotes: &EmoteSet,
+    segments: &mut Vec<ChatSegment>,
+    text_buf: &mut String,
+) {
+    for token in chunk.split_whitespace() {
+        if let Some(emote) = emotes.get(token).or_else(|| emotes.get_kick_shortcode(token)) {
+            flush_text(segments, text_buf);
             segments.push(ChatSegment::Emote {
                 key: emote.key.clone(),
                 name: emote.name.clone(),
@@ -168,9 +283,6 @@ pub fn parse_message_segments(content: &str, emotes: &EmoteSet) -> Vec<ChatSegme
         }
         text_buf.push_str(token);
     }
-
-    flush_text(&mut segments, &mut text_buf);
-    segments
 }
 
 /// Strips invisible 7TV/Kick spam-bypass characters (e.g. U+E0000 tag block, U+034F)
@@ -243,6 +355,65 @@ fn flush_text(segments: &mut Vec<ChatSegment>, buf: &mut String) {
     }
 }
 
+async fn fetch_kick_native_emotes(slug: &str) -> Vec<EmoteInfo> {
+    if slug.is_empty() || slug == "direct" {
+        return Vec::new();
+    }
+    let url = format!("https://kick.com/emotes/{slug}");
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut cmd = tokio::process::Command::new(curl_bin);
+    cmd.args([
+        "-sS",
+        "--max-time",
+        "8",
+        "-H",
+        "Accept: application/json",
+        "-A",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        &url,
+    ]);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+    let Ok(output) = cmd.output().await else {
+        return Vec::new();
+    };
+    if !output.status.success() || output.stdout.is_empty() {
+        return Vec::new();
+    }
+
+    let Ok(groups) = serde_json::from_slice::<Vec<KickEmoteGroup>>(&output.stdout) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for group in groups {
+        for e in group.emotes.unwrap_or_default() {
+            out.push(EmoteInfo {
+                key: format!("kick:{}", e.id),
+                insert_text: format!(":{}:", e.name),
+                name: e.name,
+                url: format!("https://files.kick.com/emotes/{}/fullsize", e.id),
+                animated: true,
+                is_kick_native: true,
+            });
+        }
+    }
+    debug!("Loaded {} native Kick emotes for '{slug}'", out.len());
+    out
+}
+
+#[derive(Debug, Deserialize)]
+struct KickEmoteGroup {
+    emotes: Option<Vec<KickNativeEmote>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KickNativeEmote {
+    id: u64,
+    name: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct SevenTvUserResponse {
     emote_set: Option<SevenTvEmoteSet>,
@@ -289,8 +460,10 @@ mod tests {
             EmoteInfo {
                 key: "7tv:abc".into(),
                 name: "xdd".into(),
+                insert_text: "xdd".into(),
                 url: "https://cdn.7tv.app/emote/abc/1x.webp".into(),
                 animated: false,
+                is_kick_native: false,
             },
         );
 

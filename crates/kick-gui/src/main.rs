@@ -23,7 +23,8 @@ use kick_api::oauth::{
 };
 use kick_api::{ChannelInfo, KickClient, StreamQuality, normalize_slug, select_quality};
 use kick_chat::{
-    ChatEvent, ChatMessage, ChatSegment, EmoteSet, parse_message_segments, spawn_chat_listener,
+    ChatEvent, ChatMessage, ChatSegment, EmoteInfo, EmoteSet, parse_message_segments,
+    spawn_chat_listener,
 };
 use player::{LowRamProfile, MpvIpc, MpvPlayer, RamMonitor, RamSnapshot};
 use raw_window_handle::RawWindowHandle;
@@ -78,6 +79,18 @@ enum SidebarTab {
     Chat,
     Favorites,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmotePickerTab {
+    SevenTv,
+    Kick,
+}
+
+#[derive(Debug, Clone)]
+struct ChannelPreview {
+    info: ChannelInfo,
+    thumbnail: Option<image::Handle>,
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +156,19 @@ struct KickApp {
     chat_input: String,
     chat_sending: bool,
     chat_send_error: Option<String>,
+    // Emote picker state
+    emote_picker_open: bool,
+    emote_picker_tab: EmotePickerTab,
+    emote_picker_query: String,
+    emote_picker_page: usize,
+    // Live channel previews (favorites + history thumbnails)
+    channel_previews: HashMap<String, ChannelPreview>,
+    previews_loading: bool,
+    // One-time followed channels import (never persisted to disk)
+    import_token_input: String,
+    import_bulk_input: String,
+    import_in_progress: bool,
+    import_status: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -171,7 +197,22 @@ enum Message {
     StopPlayback,
     PlaybackStopped,
     AddFavoriteCurrent,
+    AddFavoriteSlug(String),
     RemoveFavorite(String),
+    ClearHistory,
+    ImportTokenChanged(String),
+    ImportBulkChanged(String),
+    RunImportFollowed,
+    RunImportBulk,
+    FollowedImported(Result<Vec<String>, String>),
+    RefreshPreviewsTick,
+    PreviewLoaded(String, ChannelInfo, Option<Vec<u8>>),
+    ToggleEmotePicker,
+    SelectEmotePickerTab(EmotePickerTab),
+    EmotePickerQueryChanged(String),
+    EmotePickerPrevPage,
+    EmotePickerNextPage,
+    InsertEmote(String),
     SetDefaultQuality(String),
     SetCacheLimit(u32),
     ToggleNoOsc(bool),
@@ -253,13 +294,27 @@ impl KickApp {
                 chat_input: String::new(),
                 chat_sending: false,
                 chat_send_error: None,
+                emote_picker_open: false,
+                emote_picker_tab: EmotePickerTab::SevenTv,
+                emote_picker_query: String::new(),
+                emote_picker_page: 0,
+                channel_previews: HashMap::new(),
+                previews_loading: false,
+                import_token_input: String::new(),
+                import_bulk_input: String::new(),
+                import_in_progress: false,
+                import_status: None,
             },
-            Task::perform(
-                async {
-                    let _ = tokio::task::spawn_blocking(player::profile::detect_mpv_binary).await;
-                },
-                |_| Message::NoOp,
-            ),
+            Task::batch([
+                Task::perform(
+                    async {
+                        let _ =
+                            tokio::task::spawn_blocking(player::profile::detect_mpv_binary).await;
+                    },
+                    |_| Message::NoOp,
+                ),
+                Task::done(Message::RefreshPreviewsTick),
+            ]),
         )
     }
 
@@ -306,6 +361,8 @@ impl KickApp {
         let mut subs = vec![
             win_events,
             iced::time::every(Duration::from_millis(2500)).map(|_| Message::RamTick),
+            // Refresh favorite & history live thumbnails every 10 minutes
+            iced::time::every(Duration::from_secs(600)).map(|_| Message::RefreshPreviewsTick),
         ];
 
         if self.active.is_some() {
@@ -321,7 +378,17 @@ impl KickApp {
         if !self.fullscreen {
             let scope_visible = self.active.is_none()
                 || self.active.as_ref().is_some_and(|a| a.audio_only);
-            let tick_ms = if scope_visible { 33 } else { 100 };
+            let tick_ms = if scope_visible {
+                // Smooth ~50 FPS on the compact 116px banner across all tabs (~44 MiB RAM).
+                20
+            } else if self.has_animated_emotes
+                && self.sidebar_open
+                && self.sidebar_tab == SidebarTab::Chat
+            {
+                80
+            } else {
+                250
+            };
             subs.push(
                 iced::time::every(Duration::from_millis(tick_ms)).map(|_| Message::AnimTick),
             );
@@ -380,38 +447,82 @@ impl KickApp {
                 ..
             } = seg
             {
-                if self.emote_cache.contains_key(key) || self.emote_inflight.contains(key) {
-                    continue;
+                if let Some(t) = self.spawn_emote_fetch(key, url, *animated) {
+                    tasks.push(t);
                 }
-                self.emote_inflight.insert(key.clone());
-                let key_owned = key.clone();
-                let url_owned = url.clone();
-                let is_anim = *animated;
-                let http = self.http_emotes.clone();
-                tasks.push(Task::perform(
-                    async move {
-                        let bytes = match http.get(&url_owned).send().await {
-                            Ok(resp) if resp.status().is_success() => {
-                                resp.bytes().await.ok().map(|b| b.to_vec())
-                            }
-                            _ => None,
-                        };
-                        let decoded = match bytes {
-                            Some(raw) => {
-                                tokio::task::spawn_blocking(move || decode_emote(raw, is_anim))
-                                    .await
-                                    .ok()
-                                    .flatten()
-                            }
-                            None => None,
-                        };
-                        (key_owned, decoded)
-                    },
-                    |(k, e)| Message::EmoteFetched(k, e),
-                ));
             }
         }
         tasks
+    }
+
+    fn queue_emote_info_downloads(&mut self, items: &[EmoteInfo]) -> Vec<Task<Message>> {
+        let mut tasks = Vec::new();
+        for item in items {
+            if let Some(t) = self.spawn_emote_fetch(&item.key, &item.url, item.animated) {
+                tasks.push(t);
+            }
+        }
+        tasks
+    }
+
+    fn spawn_emote_fetch(
+        &mut self,
+        key: &str,
+        url: &str,
+        animated: bool,
+    ) -> Option<Task<Message>> {
+        if self.emote_cache.contains_key(key) || self.emote_inflight.contains(key) {
+            return None;
+        }
+        self.emote_inflight.insert(key.to_string());
+        let key_owned = key.to_string();
+        let url_owned = url.to_string();
+        let http = self.http_emotes.clone();
+        Some(Task::perform(
+            async move {
+                let bytes = match http.get(&url_owned).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        resp.bytes().await.ok().map(|b| b.to_vec())
+                    }
+                    _ => None,
+                };
+                let decoded = match bytes {
+                    Some(raw) => {
+                        tokio::task::spawn_blocking(move || decode_emote(raw, animated))
+                            .await
+                            .ok()
+                            .flatten()
+                    }
+                    None => None,
+                };
+                (key_owned, decoded)
+            },
+            |(k, e)| Message::EmoteFetched(k, e),
+        ))
+    }
+
+    fn picker_page_items(&self) -> (Vec<EmoteInfo>, usize, usize) {
+        const PAGE_SIZE: usize = 35;
+        let (items, total) = match self.emote_picker_tab {
+            EmotePickerTab::SevenTv => {
+                self.emote_set
+                    .list_7tv_page(&self.emote_picker_query, self.emote_picker_page, PAGE_SIZE)
+            }
+            EmotePickerTab::Kick => {
+                self.emote_set
+                    .list_kick_page(&self.emote_picker_query, self.emote_picker_page, PAGE_SIZE)
+            }
+        };
+        let total_pages = total.div_ceil(PAGE_SIZE).max(1);
+        (items, total, total_pages)
+    }
+
+    fn refresh_picker_emote_thumbs(&mut self) -> Task<Message> {
+        if !self.emote_picker_open {
+            return Task::none();
+        }
+        let (items, _, _) = self.picker_page_items();
+        Task::batch(self.queue_emote_info_downloads(&items))
     }
 
     fn push_chat_message(&mut self, msg: ChatMessage) -> Vec<Task<Message>> {
@@ -513,7 +624,7 @@ impl KickApp {
 
                         let (qualities_res, emote_set) = tokio::join!(
                             client.fetch_qualities(playback_url),
-                            EmoteSet::fetch_for_kick_user(info.user_id),
+                            EmoteSet::fetch_for_channel(&info.slug, info.user_id),
                         );
 
                         let qualities = qualities_res.map_err(|e| e.to_string())?;
@@ -568,7 +679,9 @@ impl KickApp {
                     Ok((stream, emote_set)) => {
                         self.ram_monitor.set_player_pid(stream.pid);
                         self.ram_snapshot = self.ram_monitor.sample();
+                        self.config.record_recent(&stream.info.slug);
                         self.emote_set = emote_set;
+                        self.emote_picker_open = false;
                         self.chat_messages.clear();
 
                         if let Some(host) = &self.video_host {
@@ -826,12 +939,165 @@ impl KickApp {
                     && self.config.add_favorite(&slug)
                 {
                     self.status_message = Some(format!("'{slug}' guardado en favoritos."));
+                    return Task::done(Message::RefreshPreviewsTick);
+                }
+                Task::none()
+            }
+            Message::AddFavoriteSlug(slug) => {
+                if self.config.add_favorite(&slug) {
+                    self.status_message = Some(format!("'{slug}' guardado en favoritos."));
                 }
                 Task::none()
             }
             Message::RemoveFavorite(slug) => {
                 self.config.remove_favorite(&slug);
                 Task::none()
+            }
+            Message::ClearHistory => {
+                self.config.clear_recent();
+                Task::none()
+            }
+            Message::ImportTokenChanged(val) => {
+                self.import_token_input = val;
+                Task::none()
+            }
+            Message::ImportBulkChanged(val) => {
+                self.import_bulk_input = val;
+                Task::none()
+            }
+            Message::RunImportFollowed => {
+                if self.import_in_progress || self.import_token_input.trim().is_empty() {
+                    return Task::none();
+                }
+                self.import_in_progress = true;
+                self.import_status = Some("Importando canales seguidos desde Kick...".into());
+                let token = self.import_token_input.clone();
+                let client = self.client.clone();
+                Task::perform(
+                    async move {
+                        client
+                            .fetch_followed_channels(&token)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::FollowedImported,
+                )
+            }
+            Message::RunImportBulk => {
+                let raw = self.import_bulk_input.clone();
+                let mut added = 0usize;
+                for token in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+                    if let Ok(slug) = normalize_slug(token)
+                        && self.config.add_favorite(&slug)
+                    {
+                        added += 1;
+                    }
+                }
+                self.import_bulk_input.clear();
+                self.import_status = Some(format!(
+                    "Se agregaron {added} canales nuevos a Favoritos."
+                ));
+                if added > 0 {
+                    return Task::done(Message::RefreshPreviewsTick);
+                }
+                Task::none()
+            }
+            Message::FollowedImported(res) => {
+                self.import_in_progress = false;
+                match res {
+                    Ok(slugs) => {
+                        let total = slugs.len();
+                        let mut added = 0usize;
+                        for slug in slugs {
+                            if self.config.add_favorite(&slug) {
+                                added += 1;
+                            }
+                        }
+                        // Clear sensitive session_token from memory immediately.
+                        self.import_token_input.clear();
+                        self.import_status = Some(format!(
+                            "Encontrados {total} seguidos ({added} nuevos agregados a FAVS)."
+                        ));
+                        return Task::done(Message::RefreshPreviewsTick);
+                    }
+                    Err(err) => {
+                        self.import_status = Some(format!("Error: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::RefreshPreviewsTick => {
+                let tracked = self.config.tracked_channels();
+                if tracked.is_empty() {
+                    return Task::none();
+                }
+                self.previews_loading = true;
+                let mut tasks = Vec::new();
+                for slug in tracked {
+                    let client = self.client.clone();
+                    let http = self.http_emotes.clone();
+                    tasks.push(Task::perform(
+                        async move {
+                            let Ok(info) = client.resolve_channel(&slug).await else {
+                                return None;
+                            };
+                            let thumb_bytes = if info.is_live
+                                && let Some(url) = info.thumbnail_url.as_deref()
+                            {
+                                fetch_bytes_with_curl_fallback(&http, url).await
+                            } else {
+                                None
+                            };
+                            Some((slug, info, thumb_bytes))
+                        },
+                        |opt| match opt {
+                            Some((s, i, b)) => Message::PreviewLoaded(s, i, b),
+                            None => Message::NoOp,
+                        },
+                    ));
+                }
+                Task::batch(tasks)
+            }
+            Message::PreviewLoaded(slug, info, thumb_bytes) => {
+                self.previews_loading = false;
+                let thumbnail = thumb_bytes.map(image::Handle::from_bytes);
+                self.channel_previews
+                    .insert(slug, ChannelPreview { info, thumbnail });
+                Task::none()
+            }
+            Message::ToggleEmotePicker => {
+                self.emote_picker_open = !self.emote_picker_open;
+                self.refresh_picker_emote_thumbs()
+            }
+            Message::SelectEmotePickerTab(tab) => {
+                self.emote_picker_tab = tab;
+                self.emote_picker_page = 0;
+                self.refresh_picker_emote_thumbs()
+            }
+            Message::EmotePickerQueryChanged(q) => {
+                self.emote_picker_query = q;
+                self.emote_picker_page = 0;
+                self.refresh_picker_emote_thumbs()
+            }
+            Message::EmotePickerPrevPage => {
+                self.emote_picker_page = self.emote_picker_page.saturating_sub(1);
+                self.refresh_picker_emote_thumbs()
+            }
+            Message::EmotePickerNextPage => {
+                let (_, _, total_pages) = self.picker_page_items();
+                if self.emote_picker_page + 1 < total_pages {
+                    self.emote_picker_page += 1;
+                }
+                self.refresh_picker_emote_thumbs()
+            }
+            Message::InsertEmote(code) => {
+                if !self.chat_input.is_empty() && !self.chat_input.ends_with(' ') {
+                    self.chat_input.push(' ');
+                }
+                self.chat_input.push_str(&code);
+                self.chat_input.push(' ');
+                let segs = parse_message_segments(&self.chat_input, &self.emote_set);
+                Task::batch(self.queue_emote_downloads(&segs))
             }
             Message::SetDefaultQuality(q) => {
                 self.config.default_quality = q;
@@ -916,13 +1182,15 @@ impl KickApp {
             Message::ChatInputChanged(val) => {
                 self.chat_input = val;
                 self.chat_send_error = None;
-                Task::none()
+                let segs = parse_message_segments(&self.chat_input, &self.emote_set);
+                Task::batch(self.queue_emote_downloads(&segs))
             }
             Message::SendChatMessage => {
-                let text_to_send = self.chat_input.trim().to_string();
-                if text_to_send.is_empty() || self.chat_sending {
+                let raw_text = self.chat_input.trim().to_string();
+                if raw_text.is_empty() || self.chat_sending {
                     return Task::none();
                 }
+                let text_to_send = self.emote_set.expand_for_kick_send(&raw_text);
                 let Some(tokens) = self.config.oauth_tokens.clone() else {
                     self.chat_send_error = Some("Iniciá sesión en Ajustes para enviar mensajes.".into());
                     return Task::none();
@@ -939,7 +1207,7 @@ impl KickApp {
 
                 let cid = self.config.kick_client_id.clone();
                 let csec = self.config.kick_client_secret.clone();
-                let sent_copy = text_to_send.clone();
+                let sent_copy = raw_text;
 
                 Task::perform(
                     async move {
@@ -1253,8 +1521,8 @@ impl KickApp {
     fn view_left_stage(&self) -> Element<'_, Message> {
         let elapsed_s = self.anim_elapsed_ms as f32 / 1000.0;
 
-        let video_viewport: Element<'_, Message> = if let Some(active) = &self.active {
-            if active.audio_only {
+        if let Some(active) = &self.active {
+            let video_viewport: Element<'_, Message> = if active.audio_only {
                 let scope = canvas(ScopeCanvas {
                     elapsed_s,
                     audio_active: !self.paused,
@@ -1332,120 +1600,265 @@ impl KickApp {
                 )
                 .on_press(Message::VideoClicked)
                 .into()
-            }
-        } else {
-            let scope = canvas(ScopeCanvas {
-                elapsed_s,
-                audio_active: false,
-            })
-            .width(Length::Fill)
-            .height(Length::Fill);
+            };
 
-            let frame_num = ((elapsed_s * 60.0) as u32) % 1000;
-            let hud_corners = column![
-                row![
-                    text("W = LOG(Z - P(T)) - LOG(Z + P(T))")
-                        .font(theme::FONT_MONO)
-                        .size(10)
-                        .color(theme::TEXT_MUTED),
-                    Space::with_width(Length::Fill),
-                    text(format!("F{frame_num:03}/999  STANDBY // IDLE"))
-                        .font(theme::FONT_MONO)
-                        .size(10)
-                        .color(theme::TEXT_SECONDARY),
-                ],
-                Space::with_height(Length::Fill),
-                row![
-                    text("SIG // OBSIDIAN HUD")
-                        .font(theme::FONT_MONO)
-                        .size(10)
-                        .color(theme::TEXT_MUTED),
-                    Space::with_width(Length::Fill),
-                    text(format!("MEM {:03.0} MIB", self.ram_snapshot.total_mb))
-                        .font(theme::FONT_MONO)
-                        .size(10)
-                        .color(theme::TEXT_MUTED),
-                ],
-            ]
-            .padding(16)
-            .width(Length::Fill)
-            .height(Length::Fill);
-
-            let mut center = Column::new()
-                .spacing(12)
-                .align_x(Alignment::Center)
-                .push(
-                    text("KICK // LITE")
-                        .font(theme::FONT_MONO_BOLD)
-                        .size(26)
-                        .color(theme::TEXT_PRIMARY),
-                )
-                .push(
-                    text("BINARY TELEMETRY STREAM RECEIVER")
-                        .font(theme::FONT_MONO)
-                        .size(11)
-                        .color(theme::SPECTRAL_CYAN),
-                );
-
-            if let Some(err) = &self.error_message {
-                center = center.push(
-                    container(
-                        text(err)
-                            .font(theme::FONT_MONO)
-                            .size(12)
-                            .color(theme::SPECTRAL_RED),
-                    )
-                    .padding([6, 12])
-                    .style(theme::signal_badge_style(theme::SPECTRAL_RED)),
-                );
-            } else if let Some(msg) = &self.status_message {
-                center = center.push(
-                    text(msg)
-                        .font(theme::FONT_MONO)
-                        .size(12)
-                        .color(theme::TEXT_SECONDARY),
-                );
-            }
-
-            if !self.config.favorites.is_empty() {
-                let mut fav_row = Row::new().spacing(6);
-                for fav in self.config.favorites.iter().take(8) {
-                    fav_row = fav_row.push(
-                        button(
-                            text(fav.to_uppercase())
-                                .font(theme::FONT_MONO_BOLD)
-                                .size(11),
-                        )
-                        .padding([8, 12])
-                        .style(theme::hud_button)
-                        .on_press(Message::LaunchChannel(fav.clone())),
-                    );
-                }
-                center = center.push(Space::with_height(4)).push(fav_row.wrap());
-            }
-
-            let overlay = container(
-                container(center)
-                    .padding([20, 28])
-                    .style(theme::module_card_style),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center);
-
-            stack![scope, hud_corners, overlay]
+            let bottom_bar = self.view_bottom_bar();
+            return column![video_viewport, bottom_bar]
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .into()
-        };
+                .into();
+        }
 
-        let bottom_bar = self.view_bottom_bar();
+        // --- Idle Home Dashboard (no empty 108px bottom bar!) ---
+        // 1. Panoramic Binary Telemetry oscilloscope banner (116px tall, unobstructed waves)
+        let scope = canvas(ScopeCanvas {
+            elapsed_s,
+            audio_active: false,
+        })
+        .width(Length::Fill)
+        .height(Length::Fixed(116.0));
 
-        column![video_viewport, bottom_bar]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        let frame_num = ((elapsed_s * 60.0) as u32) % 1000;
+        let banner_hud = column![
+            row![
+                text("W = LOG(Z - P(T)) - LOG(Z + P(T))")
+                    .font(theme::FONT_MONO)
+                    .size(10)
+                    .color(theme::TEXT_MUTED),
+                Space::with_width(Length::Fill),
+                text(format!("F{frame_num:03}/999  OBSIDIAN HUD"))
+                    .font(theme::FONT_MONO)
+                    .size(10)
+                    .color(theme::TEXT_MUTED),
+            ],
+            Space::with_height(Length::Fill),
+            column![
+                text("KICK // LITE")
+                    .font(theme::FONT_MONO_BOLD)
+                    .size(20)
+                    .color(theme::TEXT_PRIMARY),
+                text("ULTRA-LOW RAM STREAM RECEIVER")
+                    .font(theme::FONT_MONO)
+                    .size(10)
+                    .color(theme::SPECTRAL_CYAN),
+            ]
+            .spacing(2)
+            .align_x(Alignment::Center)
+            .width(Length::Fill),
+            Space::with_height(Length::Fill),
+        ]
+        .padding([10, 16])
+        .width(Length::Fill)
+        .height(Length::Fixed(116.0));
+
+        let telemetry_banner = container(
+            stack![scope, banner_hud]
+                .width(Length::Fill)
+                .height(Length::Fixed(116.0)),
+        )
+        .width(Length::Fill)
+        .style(theme::bar_style);
+
+        // 2. Full-width live stream cards grid
+        let mut body = Column::new().spacing(14).padding([16, 20]);
+
+        if let Some(err) = &self.error_message {
+            body = body.push(
+                container(
+                    text(err)
+                        .font(theme::FONT_MONO)
+                        .size(12)
+                        .color(theme::SPECTRAL_RED),
+                )
+                .padding([8, 12])
+                .width(Length::Fill)
+                .style(theme::signal_badge_style(theme::SPECTRAL_RED)),
+            );
+        }
+
+        let tracked = self.config.tracked_channels();
+        let live_cards: Vec<&ChannelPreview> = tracked
+            .iter()
+            .filter_map(|slug| self.channel_previews.get(slug))
+            .filter(|p| p.info.is_live)
+            .collect();
+
+        body = body.push(
+            row![
+                container(Space::new(6, 6))
+                    .style(theme::signal_led_style(theme::SPECTRAL_GREEN, 1.0)),
+                text(format!("EN VIVO AHORA ({})", live_cards.len()))
+                    .font(theme::FONT_MONO_BOLD)
+                    .size(12)
+                    .color(theme::TEXT_PRIMARY),
+                Space::with_width(Length::Fill),
+                button(
+                    text(if self.previews_loading {
+                        "SYNC..."
+                    } else {
+                        "ACTUALIZAR"
+                    })
+                    .font(theme::FONT_MONO_BOLD)
+                    .size(10)
+                )
+                .padding([5, 10])
+                .style(theme::hud_button)
+                .on_press(Message::RefreshPreviewsTick),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+
+        if live_cards.is_empty() {
+            let empty_msg = if tracked.is_empty() {
+                "Buscá un canal arriba o importá tus seguidos desde la pestaña SYS."
+            } else if self.previews_loading {
+                "Consultando canales en vivo..."
+            } else {
+                "Ninguno de tus canales guardados está en vivo ahora."
+            };
+            body = body.push(
+                container(
+                    text(empty_msg)
+                        .font(theme::FONT_MONO)
+                        .size(12)
+                        .color(theme::TEXT_MUTED),
+                )
+                .padding(20)
+                .width(Length::Fill)
+                .style(theme::module_card_style),
+            );
+        } else {
+            let mut cards_row = Row::new().spacing(12);
+            for preview in live_cards {
+                let slug = preview.info.slug.clone();
+                let thumb_widget: Element<'_, Message> = if let Some(h) = &preview.thumbnail {
+                    image(h.clone())
+                        .width(Length::Fixed(244.0))
+                        .height(Length::Fixed(137.0))
+                        .content_fit(iced::ContentFit::Cover)
+                        .into()
+                } else {
+                    container(
+                        text("LIVE // PREVIEW")
+                            .font(theme::FONT_MONO)
+                            .size(10)
+                            .color(theme::TEXT_MUTED),
+                    )
+                    .width(Length::Fixed(244.0))
+                    .height(Length::Fixed(137.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(theme::video_stage_style)
+                    .into()
+                };
+
+                let viewers_lbl = preview
+                    .info
+                    .viewers
+                    .map(|v| format!("{v}"))
+                    .unwrap_or_default();
+                let cat_lbl = preview
+                    .info
+                    .category
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_uppercase();
+                let title_raw = preview.info.title.as_deref().unwrap_or("");
+                let title_short: String = if title_raw.chars().count() > 34 {
+                    format!("{}...", title_raw.chars().take(34).collect::<String>())
+                } else {
+                    title_raw.to_string()
+                };
+
+                let card_body = column![
+                    thumb_widget,
+                    row![
+                        container(text("LIVE").font(theme::FONT_MONO_BOLD).size(9))
+                            .padding([1, 5])
+                            .style(theme::signal_badge_style(theme::SPECTRAL_RED)),
+                        text(preview.info.username.to_uppercase())
+                            .font(theme::FONT_MONO_BOLD)
+                            .size(12)
+                            .color(theme::TEXT_PRIMARY)
+                            .width(Length::Fill),
+                        text(viewers_lbl)
+                            .font(theme::FONT_MONO)
+                            .size(11)
+                            .color(theme::SPECTRAL_CYAN),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    text(title_short)
+                        .size(12)
+                        .shaping(text::Shaping::Advanced)
+                        .color(theme::TEXT_SECONDARY),
+                    text(cat_lbl)
+                        .font(theme::FONT_MONO)
+                        .size(10)
+                        .color(theme::SPECTRAL_GREEN),
+                ]
+                .spacing(5)
+                .width(Length::Fixed(244.0));
+
+                cards_row = cards_row.push(
+                    button(card_body)
+                        .padding(8)
+                        .style(theme::hud_button)
+                        .on_press(Message::LaunchChannel(slug)),
+                );
+            }
+            body = body.push(cards_row.wrap());
+        }
+
+        // Offline / recent quick-access strip
+        let offline_slugs: Vec<&String> = tracked
+            .iter()
+            .filter(|slug| {
+                !self
+                    .channel_previews
+                    .get(*slug)
+                    .is_some_and(|p| p.info.is_live)
+            })
+            .take(12)
+            .collect();
+
+        if !offline_slugs.is_empty() {
+            let mut pills = Row::new().spacing(6);
+            for slug in offline_slugs {
+                pills = pills.push(
+                    button(
+                        text(slug.to_uppercase())
+                            .font(theme::FONT_MONO)
+                            .size(11)
+                            .color(theme::TEXT_SECONDARY),
+                    )
+                    .padding([6, 10])
+                    .style(theme::hud_button)
+                    .on_press(Message::LaunchChannel(slug.clone())),
+                );
+            }
+            body = body
+                .push(Space::with_height(4))
+                .push(horizontal_rule(1))
+                .push(
+                    text("OFFLINE / RECIENTES")
+                        .font(theme::FONT_MONO_BOLD)
+                        .size(11)
+                        .color(theme::TEXT_MUTED),
+                )
+                .push(pills.wrap());
+        }
+
+        column![
+            telemetry_banner,
+            scrollable(body)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
 
     fn view_bottom_bar(&self) -> Element<'_, Message> {
@@ -1794,6 +2207,182 @@ impl KickApp {
         .spacing(8)
         .align_y(Alignment::Center);
 
+        let emote_picker_drawer: Element<'_, Message> = if self.emote_picker_open {
+            let (items, _total, total_pages) = self.picker_page_items();
+            let current_page = self.emote_picker_page.min(total_pages.saturating_sub(1));
+
+            let picker_tabs = row![
+                button(
+                    text(format!("7TV ({})", self.emote_set.len()))
+                        .font(theme::FONT_MONO_BOLD)
+                        .size(10)
+                )
+                .padding([4, 7])
+                .style(if self.emote_picker_tab == EmotePickerTab::SevenTv {
+                    theme::active_hud_button
+                } else {
+                    theme::hud_button
+                })
+                .on_press(Message::SelectEmotePickerTab(EmotePickerTab::SevenTv)),
+                button(
+                    text(format!("KICK ({})", self.emote_set.kick_len()))
+                        .font(theme::FONT_MONO_BOLD)
+                        .size(10)
+                )
+                .padding([4, 7])
+                .style(if self.emote_picker_tab == EmotePickerTab::Kick {
+                    theme::active_hud_button
+                } else {
+                    theme::hud_button
+                })
+                .on_press(Message::SelectEmotePickerTab(EmotePickerTab::Kick)),
+                text_input("FILTRAR...", &self.emote_picker_query)
+                    .font(theme::FONT_MONO)
+                    .on_input(Message::EmotePickerQueryChanged)
+                    .padding([4, 7])
+                    .size(11)
+                    .style(theme::hud_input),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center);
+
+            let grid: Element<'_, Message> = if items.is_empty() {
+                container(
+                    text("SIN EMOTES PARA MOSTRAR")
+                        .font(theme::FONT_MONO)
+                        .size(11)
+                        .color(theme::TEXT_MUTED),
+                )
+                .padding(12)
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .into()
+            } else {
+                let mut rows_col = Column::new().spacing(4);
+                for chunk in items.chunks(7) {
+                    let mut tile_row = Row::new().spacing(4).align_y(Alignment::Center);
+                    for item in chunk {
+                        let tile_content: Element<'_, Message> =
+                            if let Some(cached) = self.emote_cache.get(&item.key) {
+                                let handle = cached.handle_at(self.anim_elapsed_ms);
+                                image(handle)
+                                    .width(Length::Fixed(28.0))
+                                    .height(Length::Fixed(28.0))
+                                    .content_fit(iced::ContentFit::Contain)
+                                    .into()
+                            } else {
+                                text(item.name.chars().take(5).collect::<String>())
+                                    .font(theme::FONT_MONO)
+                                    .size(9)
+                                    .color(theme::SPECTRAL_CYAN)
+                                    .into()
+                            };
+
+                        tile_row = tile_row.push(
+                            button(
+                                container(tile_content)
+                                    .width(Length::Fixed(34.0))
+                                    .height(Length::Fixed(34.0))
+                                    .align_x(Alignment::Center)
+                                    .align_y(Alignment::Center),
+                            )
+                            .padding(2)
+                            .style(theme::hud_button)
+                            .on_press(Message::InsertEmote(item.insert_text.clone())),
+                        );
+                    }
+                    rows_col = rows_col.push(tile_row);
+                }
+
+                scrollable(rows_col.padding(iced::Padding::new(0.0).right(6.0)))
+                    .height(Length::Fixed(146.0))
+                    .width(Length::Fill)
+                    .into()
+            };
+
+            let pager = row![
+                button(text("<").font(theme::FONT_MONO_BOLD).size(10))
+                    .padding([3, 9])
+                    .style(theme::hud_button)
+                    .on_press_maybe((current_page > 0).then_some(Message::EmotePickerPrevPage)),
+                Space::with_width(Length::Fill),
+                text(format!("PÁG {:02}/{:02}", current_page + 1, total_pages))
+                    .font(theme::FONT_MONO)
+                    .size(10)
+                    .color(theme::TEXT_SECONDARY),
+                Space::with_width(Length::Fill),
+                button(text(">").font(theme::FONT_MONO_BOLD).size(10))
+                    .padding([3, 9])
+                    .style(theme::hud_button)
+                    .on_press_maybe(
+                        (current_page + 1 < total_pages).then_some(Message::EmotePickerNextPage)
+                    ),
+            ]
+            .align_y(Alignment::Center);
+
+            container(column![picker_tabs, grid, pager].spacing(6))
+                .padding(8)
+                .width(Length::Fill)
+                .style(theme::module_card_style)
+                .into()
+        } else {
+            Space::with_height(0).into()
+        };
+
+        // Live visual preview of the chat input whenever it contains any 7TV or Kick emote
+        let input_preview: Element<'_, Message> = if !self.chat_input.trim().is_empty() {
+            let preview_segs = parse_message_segments(&self.chat_input, &self.emote_set);
+            let has_emote = preview_segs
+                .iter()
+                .any(|s| matches!(s, ChatSegment::Emote { .. }));
+            if has_emote {
+                let mut prev_row = Row::new().spacing(4).align_y(Alignment::Center).push(
+                    text("PREVIEW:")
+                        .font(theme::FONT_MONO_BOLD)
+                        .size(10)
+                        .color(theme::SPECTRAL_CYAN),
+                );
+                for seg in preview_segs {
+                    match seg {
+                        ChatSegment::Text(t) => {
+                            prev_row = prev_row.push(
+                                text(t)
+                                    .size(12)
+                                    .shaping(text::Shaping::Advanced)
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                        }
+                        ChatSegment::Emote { key, name, .. } => {
+                            if let Some(cached) = self.emote_cache.get(&key) {
+                                let handle = cached.handle_at(self.anim_elapsed_ms);
+                                prev_row = prev_row.push(
+                                    image(handle)
+                                        .height(Length::Fixed(22.0))
+                                        .content_fit(iced::ContentFit::Contain),
+                                );
+                            } else {
+                                prev_row = prev_row.push(
+                                    text(name)
+                                        .font(theme::FONT_MONO)
+                                        .size(10)
+                                        .color(theme::SPECTRAL_CYAN),
+                                );
+                            }
+                        }
+                    }
+                }
+                container(prev_row.wrap())
+                    .padding([5, 8])
+                    .width(Length::Fill)
+                    .style(theme::telemetry_box_style)
+                    .into()
+            } else {
+                Space::with_height(0).into()
+            }
+        } else {
+            Space::with_height(0).into()
+        };
+
         let composer: Element<'_, Message> = if self.config.oauth_tokens.is_some() {
             let can_send = !self.chat_sending
                 && !self.chat_input.trim().is_empty()
@@ -1811,6 +2400,14 @@ impl KickApp {
             box_col
                 .push(
                     row![
+                        button(text("EMOTES").font(theme::FONT_MONO_BOLD).size(10))
+                            .padding([8, 8])
+                            .style(if self.emote_picker_open {
+                                theme::active_hud_button
+                            } else {
+                                theme::hud_button
+                            })
+                            .on_press(Message::ToggleEmotePicker),
                         text_input("TX // MENSAJE AL CHAT...", &self.chat_input)
                             .on_input(Message::ChatInputChanged)
                             .on_submit(Message::SendChatMessage)
@@ -1831,61 +2428,235 @@ impl KickApp {
                 )
                 .into()
         } else {
-            button(
-                text("LOGIN OAUTH EN [SYS] PARA CHATEAR")
-                    .font(theme::FONT_MONO_BOLD)
-                    .size(11)
-                    .align_x(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding([8, 10])
-            .style(theme::hud_button)
-            .on_press(Message::SelectSidebarTab(SidebarTab::Settings))
+            row![
+                button(text("EMOTES").font(theme::FONT_MONO_BOLD).size(10))
+                    .padding([8, 8])
+                    .style(if self.emote_picker_open {
+                        theme::active_hud_button
+                    } else {
+                        theme::hud_button
+                    })
+                    .on_press(Message::ToggleEmotePicker),
+                button(
+                    text("LOGIN OAUTH EN [SYS] PARA CHATEAR")
+                        .font(theme::FONT_MONO_BOLD)
+                        .size(10)
+                        .align_x(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([8, 8])
+                .style(theme::hud_button)
+                .on_press(Message::SelectSidebarTab(SidebarTab::Settings)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
             .into()
         };
 
-        column![chat_meta, messages_view, horizontal_rule(1), footer, composer]
-            .spacing(8)
-            .height(Length::Fill)
-            .into()
+        column![
+            chat_meta,
+            messages_view,
+            horizontal_rule(1),
+            footer,
+            emote_picker_drawer,
+            input_preview,
+            composer
+        ]
+        .spacing(8)
+        .height(Length::Fill)
+        .into()
     }
 
     fn view_favorites_tab(&self) -> Element<'_, Message> {
+        let mut col = Column::new().spacing(8);
+
+        // Header + manual refresh button
+        col = col.push(
+            row![
+                text("FAVORITOS")
+                    .font(theme::FONT_MONO_BOLD)
+                    .size(11)
+                    .color(theme::SPECTRAL_CYAN),
+                Space::with_width(Length::Fill),
+                button(
+                    text(if self.previews_loading {
+                        "SYNC..."
+                    } else {
+                        "REFRESH"
+                    })
+                    .font(theme::FONT_MONO_BOLD)
+                    .size(10)
+                )
+                .padding([4, 8])
+                .style(theme::hud_button)
+                .on_press(Message::RefreshPreviewsTick),
+            ]
+            .align_y(Alignment::Center),
+        );
+
         if self.config.favorites.is_empty() {
-            return container(
-                text("SIN FAVORITOS.\nINGRESÁ UN CANAL ARRIBA Y TOCÁ '+ FAV'.")
+            col = col.push(
+                text("SIN FAVORITOS. INGRESÁ UN CANAL ARRIBA Y TOCÁ '+ FAV'.")
                     .font(theme::FONT_MONO)
-                    .size(12)
+                    .size(11)
                     .color(theme::TEXT_MUTED),
-            )
-            .padding(16)
-            .width(Length::Fill)
-            .into();
+            );
+        } else {
+            // Sort live favorites first
+            let mut favs: Vec<&String> = self.config.favorites.iter().collect();
+            favs.sort_by_key(|slug| {
+                let live = self
+                    .channel_previews
+                    .get(*slug)
+                    .is_some_and(|p| p.info.is_live);
+                !live
+            });
+
+            for fav in favs {
+                let preview = self.channel_previews.get(fav);
+                let is_live = preview.is_some_and(|p| p.info.is_live);
+                let viewers_txt = preview
+                    .and_then(|p| p.info.viewers)
+                    .filter(|_| is_live)
+                    .map(|v| format!("{v}"))
+                    .unwrap_or_else(|| "OFF".into());
+                let cat_txt = preview
+                    .and_then(|p| p.info.category.as_deref())
+                    .filter(|_| is_live)
+                    .unwrap_or("");
+
+                let mut name_col = Column::new().spacing(2).push(
+                    text(fav.to_uppercase())
+                        .font(theme::FONT_MONO_BOLD)
+                        .size(12)
+                        .color(if is_live {
+                            theme::TEXT_PRIMARY
+                        } else {
+                            theme::TEXT_SECONDARY
+                        }),
+                );
+                if !cat_txt.is_empty() {
+                    name_col = name_col.push(
+                        text(cat_txt.to_uppercase())
+                            .font(theme::FONT_MONO)
+                            .size(9)
+                            .color(theme::SPECTRAL_GREEN),
+                    );
+                }
+
+                let item_row = row![
+                    container(Space::new(6, 6)).style(theme::signal_led_style(
+                        if is_live {
+                            theme::SPECTRAL_GREEN
+                        } else {
+                            theme::TEXT_DISABLED
+                        },
+                        1.0
+                    )),
+                    name_col.width(Length::Fill),
+                    text(viewers_txt)
+                        .font(theme::FONT_MONO)
+                        .size(11)
+                        .color(if is_live {
+                            theme::SPECTRAL_CYAN
+                        } else {
+                            theme::TEXT_MUTED
+                        }),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                col = col.push(
+                    row![
+                        button(item_row)
+                            .width(Length::Fill)
+                            .padding([7, 10])
+                            .style(theme::hud_button)
+                            .on_press(Message::LaunchChannel(fav.clone())),
+                        button(text("x").font(theme::FONT_MONO).size(11))
+                            .padding([7, 9])
+                            .style(theme::ghost_danger_button)
+                            .on_press(Message::RemoveFavorite(fav.clone())),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                );
+            }
         }
 
-        let mut col = Column::new().spacing(6);
-        for fav in &self.config.favorites {
-            col = col.push(
+        // Watched history section
+        col = col
+            .push(Space::with_height(4))
+            .push(horizontal_rule(1))
+            .push(
                 row![
+                    text(format!("HISTORIAL ({})", self.config.recent_channels.len()))
+                        .font(theme::FONT_MONO_BOLD)
+                        .size(11)
+                        .color(theme::SPECTRAL_YELLOW),
+                    Space::with_width(Length::Fill),
+                    button(text("CLR").font(theme::FONT_MONO_BOLD).size(10))
+                        .padding([4, 8])
+                        .style(theme::hud_button)
+                        .on_press(Message::ClearHistory),
+                ]
+                .align_y(Alignment::Center),
+            );
+
+        if self.config.recent_channels.is_empty() {
+            col = col.push(
+                text("LOS CANALES QUE MIRES APARECERÁN AQUÍ.")
+                    .font(theme::FONT_MONO)
+                    .size(11)
+                    .color(theme::TEXT_MUTED),
+            );
+        } else {
+            for recent in &self.config.recent_channels {
+                let is_fav = self.config.favorites.iter().any(|f| f == recent);
+                let is_live = self
+                    .channel_previews
+                    .get(recent)
+                    .is_some_and(|p| p.info.is_live);
+
+                let mut r = row![
                     button(
-                        text(fav.to_uppercase())
-                            .font(theme::FONT_MONO_BOLD)
-                            .size(12)
+                        row![
+                            container(Space::new(5, 5)).style(theme::signal_led_style(
+                                if is_live {
+                                    theme::SPECTRAL_GREEN
+                                } else {
+                                    theme::TEXT_DISABLED
+                                },
+                                1.0
+                            )),
+                            text(recent.to_uppercase())
+                                .font(theme::FONT_MONO)
+                                .size(11)
+                                .color(theme::TEXT_SECONDARY),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center)
                     )
                     .width(Length::Fill)
-                    .padding([9, 12])
+                    .padding([6, 10])
                     .style(theme::hud_button)
-                    .on_press(Message::LaunchChannel(fav.clone())),
-                    button(text("X").font(theme::FONT_MONO_BOLD).size(12))
-                        .padding([9, 12])
-                        .style(theme::danger_button)
-                        .on_press(Message::RemoveFavorite(fav.clone())),
+                    .on_press(Message::LaunchChannel(recent.clone())),
                 ]
-                .spacing(6),
-            );
+                .spacing(5);
+
+                if !is_fav {
+                    r = r.push(
+                        button(text("+").font(theme::FONT_MONO_BOLD).size(11))
+                            .padding([6, 9])
+                            .style(theme::hud_button)
+                            .on_press(Message::AddFavoriteSlug(recent.clone())),
+                    );
+                }
+                col = col.push(r);
+            }
         }
 
-        scrollable(col)
+        scrollable(col.padding(iced::Padding::new(0.0).right(6.0)))
             .height(Length::Fill)
             .width(Length::Fill)
             .into()
@@ -2055,6 +2826,91 @@ impl KickApp {
             );
         }
 
+        let can_import_token =
+            !self.import_in_progress && !self.import_token_input.trim().is_empty();
+        let can_import_bulk = !self.import_bulk_input.trim().is_empty();
+
+        content = content
+            .push(Space::with_height(6))
+            .push(horizontal_rule(1))
+            .push(Space::with_height(4))
+            .push(
+                text("IMPORT // CANALES SEGUIDOS")
+                    .font(theme::FONT_MONO_BOLD)
+                    .size(12)
+                    .color(theme::SPECTRAL_CYAN),
+            )
+            .push(
+                text("Importación única a FAVS (el token NO se guarda en disco):")
+                    .size(12)
+                    .color(theme::TEXT_MUTED),
+            )
+            .push(
+                text("1. Pegá tu cookie 'session_token' de kick.com (F12 → Application → Cookies):")
+                    .size(11)
+                    .color(theme::TEXT_SECONDARY),
+            )
+            .push(
+                row![
+                    text_input("session_token...", &self.import_token_input)
+                        .font(theme::FONT_MONO)
+                        .on_input(Message::ImportTokenChanged)
+                        .secure(true)
+                        .padding([7, 10])
+                        .size(12)
+                        .style(theme::hud_input),
+                    button(
+                        text(if self.import_in_progress {
+                            "..."
+                        } else {
+                            "IMPORTAR"
+                        })
+                        .font(theme::FONT_MONO_BOLD)
+                        .size(11)
+                    )
+                    .padding([7, 10])
+                    .style(theme::primary_button)
+                    .on_press_maybe(can_import_token.then_some(Message::RunImportFollowed)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .push(
+                text("2. O pegá canales separados por coma/espacio:")
+                    .size(11)
+                    .color(theme::TEXT_SECONDARY),
+            )
+            .push(
+                row![
+                    text_input("canal1, canal2, canal3...", &self.import_bulk_input)
+                        .font(theme::FONT_MONO)
+                        .on_input(Message::ImportBulkChanged)
+                        .on_submit(Message::RunImportBulk)
+                        .padding([7, 10])
+                        .size(12)
+                        .style(theme::hud_input),
+                    button(text("SUMAR").font(theme::FONT_MONO_BOLD).size(11))
+                        .padding([7, 10])
+                        .style(theme::hud_button)
+                        .on_press_maybe(can_import_bulk.then_some(Message::RunImportBulk)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+
+        if let Some(status) = &self.import_status {
+            content = content.push(
+                text(status)
+                    .font(theme::FONT_MONO)
+                    .size(11)
+                    .color(if status.starts_with("Error:") {
+                        theme::SPECTRAL_RED
+                    } else {
+                        theme::SPECTRAL_GREEN
+                    }),
+            );
+        }
+
         scrollable(content)
             .height(Length::Fill)
             .width(Length::Fill)
@@ -2072,4 +2928,40 @@ fn format_uptime(started_at_unix: u64) -> String {
     let m = (elapsed % 3600) / 60;
     let s = elapsed % 60;
     format!("{h:02}:{m:02}:{s:02}")
+}
+
+async fn fetch_bytes_with_curl_fallback(http: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
+    if let Ok(resp) = http
+        .get(url)
+        .header("Cache-Control", "no-cache")
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(bytes) = resp.bytes().await
+        && !bytes.is_empty()
+    {
+        return Some(bytes.to_vec());
+    }
+
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut cmd = tokio::process::Command::new(curl_bin);
+    cmd.args([
+        "-sSL",
+        "--max-time",
+        "8",
+        "-H",
+        "Cache-Control: no-cache",
+        "-A",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        url,
+    ]);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+    let output = cmd.output().await.ok()?;
+    if output.status.success() && output.stdout.len() > 256 {
+        Some(output.stdout)
+    } else {
+        None
+    }
 }

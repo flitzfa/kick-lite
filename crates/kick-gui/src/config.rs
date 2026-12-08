@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct AppConfig {
     pub favorites: Vec<String>,
+    pub recent_channels: Vec<String>,
     pub default_quality: String,
     pub max_cache_mb: u32,
     pub no_osc: bool,
@@ -23,6 +24,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             favorites: Vec::new(),
+            recent_channels: Vec::new(),
             default_quality: "720p".to_string(),
             max_cache_mb: 8,
             no_osc: true,
@@ -78,5 +80,37 @@ impl AppConfig {
         if self.favorites.len() != before {
             self.save();
         }
+    }
+
+    pub fn record_recent(&mut self, slug: &str) {
+        let clean = slug.trim().to_ascii_lowercase();
+        if clean.is_empty() || clean == "direct" {
+            return;
+        }
+        self.recent_channels.retain(|c| c != &clean);
+        self.recent_channels.insert(0, clean);
+        self.recent_channels.truncate(15);
+        self.save();
+    }
+
+    pub fn clear_recent(&mut self) {
+        if !self.recent_channels.is_empty() {
+            self.recent_channels.clear();
+            self.save();
+        }
+    }
+
+    /// Returns deduplicated list of favorites + recent channels for live preview lookups.
+    pub fn tracked_channels(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for s in self.favorites.iter().chain(self.recent_channels.iter()) {
+            if !out.contains(s) {
+                out.push(s.clone());
+            }
+            if out.len() >= 30 {
+                break;
+            }
+        }
+        out
     }
 }
