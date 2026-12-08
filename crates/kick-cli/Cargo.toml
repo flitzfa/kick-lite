@@ -1,0 +1,17 @@
+[package]
+name = "kick-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "kick-lite"
+path = "src/main.rs"
+
+[dependencies]
+kick-api = { path = "../kick-api" }
+player = { path = "../player" }
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap = { version = "4", features = ["derive"] }

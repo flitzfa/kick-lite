@@ -1,0 +1,39 @@
+[package]
+name = "kick-gui"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "kick-lite-gui"
+path = "src/main.rs"
+
+[features]
+default = []
+bundled-mpv = ["player/bundled-mpv"]
+
+[dependencies]
+kick-api = { path = "../kick-api" }
+kick-chat = { path = "../kick-chat" }
+player = { path = "../player" }
+iced = { version = "0.13", default-features = false, features = ["tiny-skia", "tokio", "image", "canvas"] }
+image = { version = "0.24", default-features = false, features = ["gif", "png", "webp"] }
+image-webp = "0.2"
+raw-window-handle = "0.6"
+reqwest.workspace = true
+serde.workspace = true
+toml = "0.8"
+directories = "5"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

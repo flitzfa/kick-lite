@@ -1,0 +1,16 @@
+[package]
+name = "player"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+bundled-mpv = ["dep:flate2"]
+
+[dependencies]
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+flate2 = { version = "1", optional = true }

@@ -1,0 +1,16 @@
+[package]
+name = "kick-api"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.2"
+url = "2"
