@@ -161,20 +161,29 @@ impl LowRamProfile {
             "--cscale=bilinear".to_string(),
             "--dither=no".to_string(),
             "--deband=no".to_string(),
-            // Rock-solid A/V sync for HLS live streams (avoids low-latency drift).
+            // Rock-solid A/V sync + low-latency live edge for HLS streams.
+            // `live_start_index=-1` starts on the newest HLS segment instead of FFmpeg's default -3
+            // (cuts ~6-10s of startup lag without enabling `--profile=low-latency` A/V drift).
             "--video-sync=audio".to_string(),
             "--autosync=30".to_string(),
             "--framedrop=vo".to_string(),
+            "--demuxer-lavf-o=live_start_index=-1,http_persistent=1".to_string(),
             "--cache=yes".to_string(),
             "--cache-pause=yes".to_string(),
-            "--cache-pause-wait=1".to_string(),
-            format!("--cache-secs={}", self.cache_secs.max(6)),
+            "--cache-pause-wait=0.5".to_string(),
+            format!(
+                "--cache-secs={}",
+                if self.low_latency { 2 } else { self.cache_secs.max(8) }
+            ),
             format!("--demuxer-max-bytes={}MiB", self.demuxer_max_bytes_mib),
             format!(
                 "--demuxer-max-back-bytes={}MiB",
                 self.demuxer_max_back_bytes_mib
             ),
-            "--demuxer-readahead-secs=4".to_string(),
+            format!(
+                "--demuxer-readahead-secs={}",
+                if self.low_latency { "1.5" } else { "4" }
+            ),
             // Keep UI responsive immediately while stream connects.
             "--force-window=immediate".to_string(),
             "--keep-open=no".to_string(),

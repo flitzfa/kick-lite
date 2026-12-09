@@ -31,110 +31,206 @@ pub enum ChatEvent {
     Message(ChatMessage),
 }
 
-/// Spawns a lightweight background WebSocket task subscribed to a Kick chatroom.
-/// Automatically negotiates the current Pusher app_key & cluster from Kick's realtime API.
+/// Spawns a lightweight, auto-reconnecting background WebSocket task subscribed to a Kick chatroom.
+/// Automatically negotiates the current Pusher app_key & cluster, sends client keepalive pings to
+/// detect silent/half-open TCP drops, and reconnects with exponential backoff until the receiver is dropped.
 pub fn spawn_chat_listener(
     channel_id: Option<u64>,
     chatroom_id: u64,
     tx: mpsc::UnboundedSender<ChatEvent>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let (app_key, cluster) = negotiate_pusher_credentials(channel_id).await;
-        let ws_url = format!(
-            "wss://ws-{cluster}.pusher.com/app/{app_key}?protocol=7&client=js&version=8.4.0-rc2&flash=false"
-        );
-        debug!("Connecting to Kick Pusher chat: {ws_url} (chatroom {chatroom_id})");
-
-        let (ws_stream, _) = match connect_async(&ws_url).await {
-            Ok(pair) => pair,
-            Err(err) => {
-                let _ = tx.send(ChatEvent::Disconnected(format!(
-                    "Error conectando al chat: {err}"
-                )));
-                return;
-            }
-        };
-
-        let (mut write, mut read) = ws_stream.split();
+        let mut backoff_secs: u64 = 1;
         let channel_name = format!("chatrooms.{chatroom_id}.v2");
-        let mut subscribed = false;
 
-        while let Some(frame) = read.next().await {
-            match frame {
-                Ok(WsMessage::Text(txt)) => {
-                    let Ok(env) = serde_json::from_str::<PusherEnvelope>(&txt) else {
-                        continue;
-                    };
+        loop {
+            if tx.is_closed() {
+                break;
+            }
 
-                    if env.event == "pusher:connection_established" && !subscribed {
-                        let subscribe_msg = json!({
-                            "event": "pusher:subscribe",
-                            "data": {
-                                "auth": "",
-                                "channel": channel_name
+            let (app_key, cluster) = negotiate_pusher_credentials(channel_id).await;
+            let ws_url = format!(
+                "wss://ws-{cluster}.pusher.com/app/{app_key}?protocol=7&client=js&version=8.4.0-rc2&flash=false"
+            );
+            debug!("Connecting to Kick Pusher chat: {ws_url} (chatroom {chatroom_id})");
+
+            let ws_stream = match tokio::time::timeout(
+                Duration::from_secs(12),
+                connect_async(&ws_url),
+            )
+            .await
+            {
+                Ok(Ok((stream, _))) => stream,
+                Ok(Err(err)) => {
+                    warn!("Kick chat connect error: {err}");
+                    if tx
+                        .send(ChatEvent::Disconnected(format!(
+                            "Reconectando ({backoff_secs}s)..."
+                        )))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                    backoff_secs = (backoff_secs * 2).min(15);
+                    continue;
+                }
+                Err(_) => {
+                    warn!("Kick chat connect timeout");
+                    if tx
+                        .send(ChatEvent::Disconnected(format!(
+                            "Timeout, reintentando ({backoff_secs}s)..."
+                        )))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                    backoff_secs = (backoff_secs * 2).min(15);
+                    continue;
+                }
+            };
+
+            let (mut write, mut read) = ws_stream.split();
+            let mut subscribed = false;
+            let mut awaiting_pong = false;
+
+            // Pusher keepalive: if no frame arrives for 25s, send pusher:ping and wait 15s for pong.
+            // This catches silent zombie/half-open TCP connections that never emit an Err/Close.
+            loop {
+                let timeout_dur = if awaiting_pong {
+                    Duration::from_secs(15)
+                } else {
+                    Duration::from_secs(25)
+                };
+
+                tokio::select! {
+                    biased;
+                    frame_opt = read.next() => {
+                        let Some(frame) = frame_opt else {
+                            let _ = tx.send(ChatEvent::Disconnected("Reconectando...".into()));
+                            break;
+                        };
+                        awaiting_pong = false;
+
+                        match frame {
+                            Ok(WsMessage::Text(txt)) => {
+                                let Ok(env) = serde_json::from_str::<PusherEnvelope>(&txt) else {
+                                    continue;
+                                };
+
+                                if env.event == "pusher:connection_established" && !subscribed {
+                                    let subscribe_msg = json!({
+                                        "event": "pusher:subscribe",
+                                        "data": {
+                                            "auth": "",
+                                            "channel": channel_name
+                                        }
+                                    });
+                                    if let Err(err) = write
+                                        .send(WsMessage::Text(subscribe_msg.to_string().into()))
+                                        .await
+                                    {
+                                        warn!("Error subscribing to chat: {err}");
+                                        let _ = tx.send(ChatEvent::Disconnected("Reconectando...".into()));
+                                        break;
+                                    }
+                                    subscribed = true;
+                                    backoff_secs = 1;
+                                    if tx.send(ChatEvent::Connected).is_err() {
+                                        return;
+                                    }
+                                    continue;
+                                }
+
+                                if env.event == "pusher:error" {
+                                    let msg = env
+                                        .data
+                                        .get("message")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("Error de Pusher");
+                                    warn!("Pusher error: {msg}");
+                                    let _ = tx.send(ChatEvent::Disconnected(format!(
+                                        "{msg} — reconectando..."
+                                    )));
+                                    break;
+                                }
+
+                                if env.event == "pusher:ping" {
+                                    let _ = write
+                                        .send(WsMessage::Text(
+                                            r#"{"event":"pusher:pong","data":{}}"#.into(),
+                                        ))
+                                        .await;
+                                    continue;
+                                }
+
+                                if env.event == "pusher:pong" {
+                                    continue;
+                                }
+
+                                if env.event == "App\\Events\\ChatMessageEvent"
+                                    && let Some(raw_data) = env.data.as_str()
+                                    && let Ok(parsed) = serde_json::from_str::<KickChatPayload>(raw_data)
+                                {
+                                    let msg = ChatMessage {
+                                        id: parsed.id,
+                                        sender: parsed.sender.username,
+                                        color: parsed.sender.identity.and_then(|i| i.color),
+                                        content: parsed.content,
+                                    };
+                                    if tx.send(ChatEvent::Message(msg)).is_err() {
+                                        return;
+                                    }
+                                }
                             }
-                        });
-                        if let Err(err) = write
-                            .send(WsMessage::Text(subscribe_msg.to_string().into()))
-                            .await
-                        {
-                            let _ = tx.send(ChatEvent::Disconnected(format!(
-                                "Error suscribiendo al chat: {err}"
-                            )));
+                            Ok(WsMessage::Ping(payload)) => {
+                                let _ = write.send(WsMessage::Pong(payload)).await;
+                            }
+                            Ok(WsMessage::Close(frame)) => {
+                                let reason = frame
+                                    .map(|f| f.reason.to_string())
+                                    .filter(|r| !r.is_empty())
+                                    .unwrap_or_else(|| "Reconectando...".into());
+                                warn!("Kick chat WS closed: {reason}");
+                                let _ = tx.send(ChatEvent::Disconnected(reason));
+                                break;
+                            }
+                            Err(err) => {
+                                warn!("Kick chat WS error: {err}");
+                                let _ = tx.send(ChatEvent::Disconnected("Reconectando...".into()));
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ = tokio::time::sleep(timeout_dur) => {
+                        if tx.is_closed() {
                             return;
                         }
-                        subscribed = true;
-                        let _ = tx.send(ChatEvent::Connected);
-                        continue;
-                    }
-
-                    if env.event == "pusher:error" {
-                        let msg = env
-                            .data
-                            .get("message")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("Error de Pusher");
-                        let _ = tx.send(ChatEvent::Disconnected(msg.to_string()));
-                        continue;
-                    }
-
-                    if env.event == "pusher:ping" {
-                        let _ = write
-                            .send(WsMessage::Text(r#"{"event":"pusher:pong","data":{}}"#.into()))
-                            .await;
-                        continue;
-                    }
-
-                    if env.event == "App\\Events\\ChatMessageEvent"
-                        && let Some(raw_data) = env.data.as_str()
-                        && let Ok(parsed) = serde_json::from_str::<KickChatPayload>(raw_data)
-                    {
-                        let msg = ChatMessage {
-                            id: parsed.id,
-                            sender: parsed.sender.username,
-                            color: parsed.sender.identity.and_then(|i| i.color),
-                            content: parsed.content,
-                        };
-                        if tx.send(ChatEvent::Message(msg)).is_err() {
+                        if awaiting_pong {
+                            warn!("Kick chat pong timeout — forcing reconnect");
+                            let _ = tx.send(ChatEvent::Disconnected("Reconectando...".into()));
                             break;
                         }
+                        if write
+                            .send(WsMessage::Text(r#"{"event":"pusher:ping","data":{}}"#.into()))
+                            .await
+                            .is_err()
+                        {
+                            let _ = tx.send(ChatEvent::Disconnected("Reconectando...".into()));
+                            break;
+                        }
+                        awaiting_pong = true;
                     }
                 }
-                Ok(WsMessage::Close(frame)) => {
-                    let reason = frame
-                        .map(|f| f.reason.to_string())
-                        .filter(|r| !r.is_empty())
-                        .unwrap_or_else(|| "Chat desconectado.".into());
-                    let _ = tx.send(ChatEvent::Disconnected(reason));
-                    break;
-                }
-                Err(err) => {
-                    warn!("Kick chat WS error: {err}");
-                    let _ = tx.send(ChatEvent::Disconnected(format!("Conexión perdida: {err}")));
-                    break;
-                }
-                _ => {}
             }
+
+            if tx.is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            backoff_secs = (backoff_secs * 2).min(15);
         }
     })
 }

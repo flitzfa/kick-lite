@@ -38,13 +38,24 @@ use crate::telemetry::ScopeCanvas;
 
 const QUALITY_PRESETS: &[&str] = &["best", "1080p", "720p", "480p", "360p", "worst"];
 const CACHE_PRESETS: &[u32] = &[4, 8, 12, 20];
+const CHAT_DELAY_PRESETS: &[u8] = &[0, 2, 3, 4, 6, 8];
 const MAX_CHAT_MESSAGES: usize = 150;
 const MAX_CACHED_EMOTES: usize = 120;
 
 const TOP_BAR_HEIGHT: f32 = 56.0;
-const BOTTOM_BAR_HEIGHT: f32 = 108.0;
-const SIDEBAR_WIDTH: f32 = 350.0;
+const BOTTOM_BAR_HEIGHT: f32 = 96.0;
+const MINI_BAR_HEIGHT: f32 = 44.0;
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+#[derive(Debug, Clone, Copy)]
+struct LayoutMetrics {
+    is_mini: bool,
+    top_bar_h: f32,
+    bottom_bar_h: f32,
+    sidebar_w: f32,
+    compact_top: bool,
+    left_stage_w: f32,
+}
 
 fn load_app_icon() -> Option<window::Icon> {
     let img = ::image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
@@ -67,7 +78,7 @@ pub fn main() -> iced::Result {
         .theme(KickApp::theme)
         .window(window::Settings {
             size: Size::new(1280.0, 740.0),
-            min_size: Some(Size::new(920.0, 560.0)),
+            min_size: Some(Size::new(360.0, 240.0)),
             icon: load_app_icon(),
             ..Default::default()
         })
@@ -141,6 +152,7 @@ struct KickApp {
     chat_connected: bool,
     chat_status: String,
     chat_messages: VecDeque<RenderedChatMessage>,
+    chat_delay_queue: VecDeque<(Instant, ChatMessage)>,
     chat_scroll_id: scrollable::Id,
     chat_autoscroll: bool,
     emote_set: EmoteSet,
@@ -215,8 +227,11 @@ enum Message {
     InsertEmote(String),
     SetDefaultQuality(String),
     SetCacheLimit(u32),
+    SetChatDelay(u8),
     ToggleNoOsc(bool),
     ToggleAudioOnly(bool),
+    SyncLiveEdge,
+    ReconnectChat,
     ToggleChatAutoscroll(bool),
     ClearChat,
     ClientIdChanged(String),
@@ -280,6 +295,7 @@ impl KickApp {
                 chat_connected: false,
                 chat_status: "Sin chat".into(),
                 chat_messages: VecDeque::with_capacity(MAX_CHAT_MESSAGES),
+                chat_delay_queue: VecDeque::new(),
                 chat_scroll_id: scrollable::Id::unique(),
                 chat_autoscroll: true,
                 emote_set: EmoteSet::default(),
@@ -376,13 +392,16 @@ impl KickApp {
         }
 
         if !self.fullscreen {
+            let m = self.layout_metrics();
             let scope_visible = self.active.is_none()
                 || self.active.as_ref().is_some_and(|a| a.audio_only);
             let tick_ms = if scope_visible {
                 // Smooth ~50 FPS on the compact 116px banner across all tabs (~44 MiB RAM).
                 20
+            } else if m.is_mini {
+                350
             } else if self.has_animated_emotes
-                && self.sidebar_open
+                && m.sidebar_w > 0.0
                 && self.sidebar_tab == SidebarTab::Chat
             {
                 80
@@ -397,23 +416,65 @@ impl KickApp {
         Subscription::batch(subs)
     }
 
+    /// Single source of truth for responsive breakpoints shared by `view()` and `sync_video_bounds()`.
+    fn layout_metrics(&self) -> LayoutMetrics {
+        let w = self.window_size.width.max(360.0);
+        let h = self.window_size.height.max(240.0);
+
+        if self.fullscreen {
+            return LayoutMetrics {
+                is_mini: false,
+                top_bar_h: 0.0,
+                bottom_bar_h: 0.0,
+                sidebar_w: 0.0,
+                compact_top: true,
+                left_stage_w: w,
+            };
+        }
+
+        let has_stream = self.active.is_some();
+        let is_mini = has_stream && (w < 680.0 || h < 420.0);
+
+        if is_mini {
+            return LayoutMetrics {
+                is_mini: true,
+                top_bar_h: 0.0,
+                bottom_bar_h: MINI_BAR_HEIGHT,
+                sidebar_w: 0.0,
+                compact_top: true,
+                left_stage_w: w,
+            };
+        }
+
+        let show_sidebar = self.sidebar_open && (!has_stream || w >= 860.0) && w >= 680.0;
+        let sidebar_w = if !show_sidebar {
+            0.0
+        } else if w < 1160.0 {
+            300.0
+        } else {
+            350.0
+        };
+
+        LayoutMetrics {
+            is_mini: false,
+            top_bar_h: TOP_BAR_HEIGHT,
+            bottom_bar_h: if has_stream { BOTTOM_BAR_HEIGHT } else { 0.0 },
+            sidebar_w,
+            compact_top: w < 1040.0,
+            left_stage_w: (w - sidebar_w).max(200.0),
+        }
+    }
+
     fn sync_video_bounds(&self) {
         let Some(host) = &self.video_host else { return };
         let sf = self.scale_factor.max(0.5);
+        let m = self.layout_metrics();
 
-        if self.fullscreen {
-            let w = (self.window_size.width.max(1.0) * sf).round() as i32;
-            let h = (self.window_size.height.max(1.0) * sf).round() as i32;
-            host.set_bounds(0, 0, w, h);
-            return;
-        }
-
-        let sidebar_w = if self.sidebar_open { SIDEBAR_WIDTH } else { 0.0 };
-        let logical_w = (self.window_size.width - sidebar_w).max(1.0);
-        let logical_h = (self.window_size.height - TOP_BAR_HEIGHT - BOTTOM_BAR_HEIGHT).max(1.0);
+        let logical_w = m.left_stage_w.max(1.0);
+        let logical_h = (self.window_size.height - m.top_bar_h - m.bottom_bar_h).max(1.0);
 
         let x = 0;
-        let y = (TOP_BAR_HEIGHT * sf).round() as i32;
+        let y = (m.top_bar_h * sf).round() as i32;
         let w = (logical_w * sf).round() as i32;
         let h = (logical_h * sf).round() as i32;
         host.set_bounds(x, y, w, h);
@@ -424,6 +485,7 @@ impl KickApp {
             handle.abort();
         }
         self.chat_rx = None;
+        self.chat_delay_queue.clear();
         self.chat_connected = false;
         self.chat_status = "Sin chat".into();
     }
@@ -805,7 +867,7 @@ impl KickApp {
                 Task::none()
             }
             Message::MouseWheel(dy) => {
-                if !self.fullscreen {
+                if !self.fullscreen && !self.layout_metrics().is_mini {
                     return Task::none();
                 }
                 let Some(active) = &self.active else {
@@ -1109,6 +1171,49 @@ impl KickApp {
                 self.config.save();
                 Task::none()
             }
+            Message::SetChatDelay(secs) => {
+                self.config.chat_delay_secs = secs;
+                self.config.save();
+                if secs == 0 {
+                    // Immediately flush any queued messages
+                    let now = Instant::now();
+                    for (release_at, _) in &mut self.chat_delay_queue {
+                        *release_at = now;
+                    }
+                }
+                Task::none()
+            }
+            Message::SyncLiveEdge => {
+                let Some(active) = &self.active else {
+                    return Task::none();
+                };
+                let Some(url) = active
+                    .qualities
+                    .get(active.selected_quality_idx)
+                    .map(|q| q.url.clone())
+                    .or_else(|| active.info.playback_url.clone())
+                else {
+                    return Task::none();
+                };
+                let ipc_path = active.ipc_path.clone();
+                self.paused = false;
+                self.status_message = Some("Sincronizando al vivo...".into());
+                Task::perform(
+                    async move {
+                        let _ = MpvIpc::new(ipc_path).load_url(&url).await;
+                    },
+                    |_| Message::NoOp,
+                )
+            }
+            Message::ReconnectChat => {
+                if let Some(active) = &self.active
+                    && let Some(chatroom_id) = active.info.chatroom_id
+                {
+                    let channel_id = active.info.channel_id;
+                    self.connect_chat(channel_id, chatroom_id);
+                }
+                Task::none()
+            }
             Message::ToggleNoOsc(val) => {
                 self.config.no_osc = val;
                 self.config.save();
@@ -1125,6 +1230,7 @@ impl KickApp {
             }
             Message::ClearChat => {
                 self.chat_messages.clear();
+                self.chat_delay_queue.clear();
                 Task::none()
             }
             Message::ClientIdChanged(val) => {
@@ -1297,7 +1403,7 @@ impl KickApp {
             Message::ChatTick => {
                 let mut incoming = Vec::new();
                 if let Some(rx) = &mut self.chat_rx {
-                    for _ in 0..25 {
+                    for _ in 0..60 {
                         match rx.try_recv() {
                             Ok(ev) => incoming.push(ev),
                             Err(_) => break,
@@ -1305,12 +1411,19 @@ impl KickApp {
                     }
                 }
 
-                if incoming.is_empty() {
+                let now = Instant::now();
+                let has_ready_delayed = self
+                    .chat_delay_queue
+                    .front()
+                    .is_some_and(|(release_at, _)| *release_at <= now);
+
+                if incoming.is_empty() && !has_ready_delayed {
                     return Task::none();
                 }
 
                 let mut tasks = Vec::new();
                 let mut got_new_msg = false;
+                let delay_secs = self.config.chat_delay_secs;
 
                 for ev in incoming {
                     match ev {
@@ -1323,9 +1436,30 @@ impl KickApp {
                             self.chat_status = reason;
                         }
                         ChatEvent::Message(msg) => {
+                            if delay_secs == 0 {
+                                got_new_msg = true;
+                                tasks.extend(self.push_chat_message(msg));
+                            } else {
+                                if self.chat_delay_queue.len() >= 250 {
+                                    self.chat_delay_queue.pop_front();
+                                }
+                                self.chat_delay_queue.push_back((
+                                    now + Duration::from_secs(u64::from(delay_secs)),
+                                    msg,
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                while let Some((release_at, _)) = self.chat_delay_queue.front() {
+                    if *release_at <= now {
+                        if let Some((_, msg)) = self.chat_delay_queue.pop_front() {
                             got_new_msg = true;
                             tasks.extend(self.push_chat_message(msg));
                         }
+                    } else {
+                        break;
                     }
                 }
 
@@ -1364,6 +1498,8 @@ impl KickApp {
     }
 
     fn view(&self) -> Element<'_, Message> {
+        let m = self.layout_metrics();
+
         if self.fullscreen {
             return mouse_area(
                 container(Space::with_width(Length::Fill))
@@ -1375,11 +1511,15 @@ impl KickApp {
             .into();
         }
 
-        let top_bar = self.view_top_bar();
-        let left_stage = self.view_left_stage();
+        if m.is_mini {
+            return self.view_left_stage(m);
+        }
 
-        let main_row: Element<'_, Message> = if self.sidebar_open {
-            row![left_stage, self.view_sidebar()]
+        let top_bar = self.view_top_bar(m);
+        let left_stage = self.view_left_stage(m);
+
+        let main_row: Element<'_, Message> = if m.sidebar_w > 0.0 {
+            row![left_stage, self.view_sidebar(m.sidebar_w)]
                 .height(Length::Fill)
                 .width(Length::Fill)
                 .into()
@@ -1393,7 +1533,7 @@ impl KickApp {
             .into()
     }
 
-    fn view_top_bar(&self) -> Element<'_, Message> {
+    fn view_top_bar(&self, m: LayoutMetrics) -> Element<'_, Message> {
         let launch_target = self.channel_input.clone();
         let t = self.anim_elapsed_ms as f32 / 1000.0;
         let pulse = 0.55 + 0.45 * (t * 3.2).sin().abs();
@@ -1437,88 +1577,124 @@ impl KickApp {
             theme::SPECTRAL_CYAN
         };
 
-        container(
+        let narrow_idle = self.window_size.width < 560.0;
+        let search_w = if narrow_idle {
+            135.0
+        } else if m.compact_top {
+            180.0
+        } else {
+            260.0
+        };
+
+        let mut bar_row = row![
             row![
-                row![
-                    container(Space::new(8, 8))
-                        .style(theme::signal_led_style(status_led_color, pulse)),
-                    text("KICK")
-                        .font(theme::FONT_MONO_BOLD)
-                        .size(18)
-                        .color(theme::SPECTRAL_GREEN),
-                    text("//")
-                        .font(theme::FONT_MONO)
-                        .size(16)
-                        .color(theme::BORDER_TICK),
-                    text("LITE")
-                        .font(theme::FONT_MONO_BOLD)
-                        .size(18)
-                        .color(theme::TEXT_PRIMARY),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-                Space::with_width(12),
-                text_input("BUSCAR CANAL DE KICK...", &self.channel_input)
+                container(Space::new(8, 8))
+                    .style(theme::signal_led_style(status_led_color, pulse)),
+                text("KICK")
+                    .font(theme::FONT_MONO_BOLD)
+                    .size(18)
+                    .color(theme::SPECTRAL_GREEN),
+                text("//")
                     .font(theme::FONT_MONO)
-                    .on_input(Message::ChannelInputChanged)
-                    .on_submit(Message::LaunchChannel(launch_target.clone()))
-                    .padding([8, 12])
-                    .size(13)
-                    .width(Length::Fixed(270.0))
-                    .style(theme::hud_input),
-                button(
-                    text(if self.loading { "SYNC..." } else { "VER" })
-                        .font(theme::FONT_MONO_BOLD)
-                        .size(12)
-                )
-                .padding([8, 16])
-                .style(theme::primary_button)
-                .on_press_maybe(
-                    (!self.loading && !self.channel_input.trim().is_empty())
-                        .then(|| Message::LaunchChannel(launch_target))
-                ),
+                    .size(16)
+                    .color(theme::BORDER_TICK),
+                text("LITE")
+                    .font(theme::FONT_MONO_BOLD)
+                    .size(18)
+                    .color(theme::TEXT_PRIMARY),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            Space::with_width(if narrow_idle { 2 } else { 8 }),
+            text_input("BUSCAR CANAL...", &self.channel_input)
+                .font(theme::FONT_MONO)
+                .on_input(Message::ChannelInputChanged)
+                .on_submit(Message::LaunchChannel(launch_target.clone()))
+                .padding([8, 10])
+                .size(13)
+                .width(Length::Fixed(search_w))
+                .style(theme::hud_input),
+            button(
+                text(if self.loading { "SYNC..." } else { "VER" })
+                    .font(theme::FONT_MONO_BOLD)
+                    .size(12)
+            )
+            .padding([8, 12])
+            .style(theme::primary_button)
+            .on_press_maybe(
+                (!self.loading && !self.channel_input.trim().is_empty())
+                    .then(|| Message::LaunchChannel(launch_target))
+            ),
+        ]
+        .spacing(if narrow_idle { 6 } else { 8 })
+        .align_y(Alignment::Center);
+
+        if !narrow_idle {
+            bar_row = bar_row.push(
                 button(text("+ FAV").font(theme::FONT_MONO_BOLD).size(11))
-                    .padding([8, 12])
+                    .padding([8, 10])
                     .style(theme::hud_button)
                     .on_press(Message::AddFavoriteCurrent),
-                Space::with_width(Length::Fill),
+            );
+        }
+
+        bar_row = bar_row.push(Space::with_width(Length::Fill));
+
+        if !m.compact_top {
+            bar_row = bar_row.push(
                 container(hex_row)
                     .padding([6, 9])
                     .style(theme::telemetry_box_style),
+            );
+        }
+
+        if !narrow_idle {
+            bar_row = bar_row.push(
                 container(
-                    text(format!(
-                        "MEM {:03.0}+{:03.0}={:03.0}M",
-                        self.ram_snapshot.app_mb,
-                        self.ram_snapshot.player_mb,
-                        self.ram_snapshot.total_mb
-                    ))
+                    text(if m.compact_top {
+                        format!("{:.0}M", self.ram_snapshot.total_mb)
+                    } else {
+                        format!(
+                            "MEM {:03.0}+{:03.0}={:03.0}M",
+                            self.ram_snapshot.app_mb,
+                            self.ram_snapshot.player_mb,
+                            self.ram_snapshot.total_mb
+                        )
+                    })
                     .font(theme::FONT_MONO)
                     .size(11)
-                    .color(theme::TEXT_SECONDARY)
+                    .color(theme::TEXT_SECONDARY),
                 )
                 .padding([6, 10])
                 .style(theme::telemetry_box_style),
+            );
+        }
+
+        if self.window_size.width >= 860.0
+            || (self.active.is_none() && self.window_size.width >= 680.0)
+        {
+            bar_row = bar_row.push(
                 button(
                     text(if self.sidebar_open { "TEATRO" } else { "CHAT" })
                         .font(theme::FONT_MONO_BOLD)
-                        .size(11)
+                        .size(11),
                 )
                 .padding([8, 12])
                 .style(theme::hud_button)
                 .on_press(Message::ToggleSidebar),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .padding([0, 12])
-        .height(Length::Fixed(TOP_BAR_HEIGHT))
-        .width(Length::Fill)
-        .align_y(Alignment::Center)
-        .style(theme::bar_style)
-        .into()
+            );
+        }
+
+        container(bar_row)
+            .padding([0, 12])
+            .height(Length::Fixed(m.top_bar_h))
+            .width(Length::Fill)
+            .align_y(Alignment::Center)
+            .style(theme::bar_style)
+            .into()
     }
 
-    fn view_left_stage(&self) -> Element<'_, Message> {
+    fn view_left_stage(&self, m: LayoutMetrics) -> Element<'_, Message> {
         let elapsed_s = self.anim_elapsed_ms as f32 / 1000.0;
 
         if let Some(active) = &self.active {
@@ -1602,7 +1778,7 @@ impl KickApp {
                 .into()
             };
 
-            let bottom_bar = self.view_bottom_bar();
+            let bottom_bar = self.view_bottom_bar(m);
             return column![video_viewport, bottom_bar]
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -1861,11 +2037,125 @@ impl KickApp {
         .into()
     }
 
-    fn view_bottom_bar(&self) -> Element<'_, Message> {
+    fn view_bottom_bar(&self, m: LayoutMetrics) -> Element<'_, Message> {
         let t = self.anim_elapsed_ms as f32 / 1000.0;
         let pulse = 0.45 + 0.55 * (t * 4.0).sin().abs();
 
+        // --- Mini Player Mode (< 680px wide or < 420px tall): single sleek 44px row ---
+        if m.is_mini {
+            let content: Element<'_, Message> = if let Some(active) = &self.active {
+                let mut mini_row = Row::new().spacing(6).align_y(Alignment::Center);
+                mini_row = mini_row.push(
+                    button(container(Space::new(6, 6)).style(theme::live_led_style(pulse)))
+                        .padding([5, 6])
+                        .style(theme::hud_button)
+                        .on_press(Message::SyncLiveEdge),
+                );
+
+                if m.left_stage_w >= 460.0 {
+                    let name_upper = active.info.username.to_uppercase();
+                    let short_name = if name_upper.chars().count() > 12 {
+                        format!("{}..", name_upper.chars().take(12).collect::<String>())
+                    } else {
+                        name_upper
+                    };
+                    mini_row = mini_row.push(
+                        text(short_name)
+                            .font(theme::FONT_MONO_BOLD)
+                            .size(12)
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                }
+
+                mini_row = mini_row
+                    .push(
+                        button(
+                            text(if self.paused { "PLAY" } else { "PAUSA" })
+                                .font(theme::FONT_MONO_BOLD)
+                                .size(10),
+                        )
+                        .padding([5, 8])
+                        .style(if self.paused {
+                            theme::active_hud_button
+                        } else {
+                            theme::hud_button
+                        })
+                        .on_press(Message::TogglePause),
+                    )
+                    .push(
+                        button(
+                            text(if self.muted { "UNMUTE" } else { "MUTE" })
+                                .font(theme::FONT_MONO_BOLD)
+                                .size(10),
+                        )
+                        .padding([5, 8])
+                        .style(if self.muted {
+                            theme::danger_button
+                        } else {
+                            theme::hud_button
+                        })
+                        .on_press(Message::ToggleMute),
+                    );
+
+                if m.left_stage_w >= 410.0 {
+                    mini_row = mini_row.push(
+                        text(format!("{:03}%", self.volume.round() as i32))
+                            .font(theme::FONT_MONO)
+                            .size(10)
+                            .color(theme::TEXT_SECONDARY)
+                            .width(Length::Fixed(30.0)),
+                    );
+                }
+
+                let slider_w = if m.left_stage_w >= 540.0 {
+                    108.0
+                } else if m.left_stage_w >= 460.0 {
+                    82.0
+                } else {
+                    64.0
+                };
+
+                mini_row = mini_row
+                    .push(
+                        slider(0.0..=100.0, self.volume, Message::VolumeChanged)
+                            .step(2.0)
+                            .width(Length::Fixed(slider_w))
+                            .style(theme::hud_slider),
+                    )
+                    .push(Space::with_width(Length::Fill))
+                    .push(
+                        button(text("FULL").font(theme::FONT_MONO_BOLD).size(10))
+                            .padding([5, 8])
+                            .style(theme::hud_button)
+                            .on_press(Message::ToggleFullscreen),
+                    )
+                    .push(
+                        button(text("STOP").font(theme::FONT_MONO_BOLD).size(10))
+                            .padding([5, 8])
+                            .style(theme::danger_button)
+                            .on_press(Message::StopPlayback),
+                    );
+
+                mini_row.into()
+            } else {
+                Space::with_width(Length::Fill).into()
+            };
+
+            return container(content)
+                .padding([6, 10])
+                .height(Length::Fixed(m.bottom_bar_h))
+                .width(Length::Fill)
+                .align_y(Alignment::Center)
+                .style(theme::bar_style)
+                .into();
+        }
+
+        // --- Normal / Medium / Compact Mode (96px two-row HUD bar, strictly 1-line title) ---
         let content: Element<'_, Message> = if let Some(active) = &self.active {
+            let show_category = m.left_stage_w >= 760.0;
+            let show_uptime = m.left_stage_w >= 640.0;
+            let show_viewers = m.left_stage_w >= 540.0;
+
             let viewers_text = active
                 .info
                 .viewers
@@ -1883,8 +2173,38 @@ impl KickApp {
                 .unwrap_or("")
                 .to_uppercase();
 
+            // Dynamically truncate title so Row 1 NEVER wraps onto a second line
+            let mut reserved_px = 185.0 + (active.info.username.chars().count() as f32 * 9.5);
+            if show_category && !category_text.is_empty() {
+                reserved_px += (category_text.chars().count() as f32 * 7.2).min(170.0) + 16.0;
+            }
+            if show_uptime && !uptime_text.is_empty() {
+                reserved_px += 102.0;
+            }
+            if show_viewers && !viewers_text.is_empty() {
+                reserved_px += 108.0;
+            }
+            let max_title_chars = ((m.left_stage_w - reserved_px) / 7.8).clamp(10.0, 96.0) as usize;
+            let raw_title = active
+                .info
+                .title
+                .as_deref()
+                .unwrap_or("EN VIVO")
+                .replace(['\r', '\n'], " ");
+            let title_display = if raw_title.chars().count() > max_title_chars {
+                format!(
+                    "{}...",
+                    raw_title
+                        .chars()
+                        .take(max_title_chars.saturating_sub(3))
+                        .collect::<String>()
+                )
+            } else {
+                raw_title
+            };
+
             let mut top_info = row![
-                container(
+                button(
                     row![
                         container(Space::new(6, 6)).style(theme::live_led_style(pulse)),
                         text("LIVE")
@@ -1896,29 +2216,41 @@ impl KickApp {
                     .align_y(Alignment::Center)
                 )
                 .padding([3, 8])
-                .style(theme::signal_badge_style(theme::SPECTRAL_RED)),
+                .style(theme::danger_button)
+                .on_press(Message::SyncLiveEdge),
                 text(active.info.username.to_uppercase())
                     .font(theme::FONT_MONO_BOLD)
-                    .size(15)
+                    .size(14)
                     .color(theme::TEXT_PRIMARY),
                 text("//")
                     .font(theme::FONT_MONO)
                     .size(13)
                     .color(theme::BORDER_TICK),
-                text(active.info.title.as_deref().unwrap_or("EN VIVO"))
+                text(title_display)
                     .size(13)
                     .shaping(text::Shaping::Advanced)
+                    .wrapping(text::Wrapping::None)
                     .color(theme::TEXT_SECONDARY)
                     .width(Length::Fill),
-                text(category_text)
-                    .font(theme::FONT_MONO_BOLD)
-                    .size(11)
-                    .color(theme::SPECTRAL_GREEN),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
 
-            if !uptime_text.is_empty() {
+            if show_category && !category_text.is_empty() {
+                let cat_short = if category_text.chars().count() > 22 {
+                    format!("{}...", category_text.chars().take(19).collect::<String>())
+                } else {
+                    category_text
+                };
+                top_info = top_info.push(
+                    text(cat_short)
+                        .font(theme::FONT_MONO_BOLD)
+                        .size(11)
+                        .color(theme::SPECTRAL_GREEN),
+                );
+            }
+
+            if show_uptime && !uptime_text.is_empty() {
                 top_info = top_info.push(
                     container(
                         text(format!("UP {uptime_text}"))
@@ -1931,7 +2263,7 @@ impl KickApp {
                 );
             }
 
-            if !viewers_text.is_empty() {
+            if show_viewers && !viewers_text.is_empty() {
                 top_info = top_info.push(
                     container(
                         text(viewers_text)
@@ -1944,24 +2276,51 @@ impl KickApp {
                 );
             }
 
-            let mut quality_pills = Row::new().spacing(4);
-            for (idx, q) in active.qualities.iter().enumerate() {
-                let is_selected = idx == active.selected_quality_idx;
-                quality_pills = quality_pills.push(
+            let compact_controls = m.left_stage_w < 780.0;
+            let slider_w = if compact_controls {
+                82.0
+            } else if m.left_stage_w < 920.0 {
+                104.0
+            } else {
+                128.0
+            };
+
+            let quality_widget: Element<'_, Message> = if compact_controls {
+                if let Some(q) = active.qualities.get(active.selected_quality_idx) {
+                    let next_idx = (active.selected_quality_idx + 1) % active.qualities.len().max(1);
                     button(
                         text(q.label.to_uppercase())
                             .font(theme::FONT_MONO_BOLD)
                             .size(11),
                     )
                     .padding([5, 8])
-                    .style(if is_selected {
-                        theme::active_hud_button
-                    } else {
-                        theme::hud_button
-                    })
-                    .on_press(Message::SwitchQuality(idx)),
-                );
-            }
+                    .style(theme::active_hud_button)
+                    .on_press(Message::SwitchQuality(next_idx))
+                    .into()
+                } else {
+                    Space::with_width(0).into()
+                }
+            } else {
+                let mut quality_pills = Row::new().spacing(4);
+                for (idx, q) in active.qualities.iter().enumerate() {
+                    let is_selected = idx == active.selected_quality_idx;
+                    quality_pills = quality_pills.push(
+                        button(
+                            text(q.label.to_uppercase())
+                                .font(theme::FONT_MONO_BOLD)
+                                .size(11),
+                        )
+                        .padding([5, 7])
+                        .style(if is_selected {
+                            theme::active_hud_button
+                        } else {
+                            theme::hud_button
+                        })
+                        .on_press(Message::SwitchQuality(idx)),
+                    );
+                }
+                quality_pills.into()
+            };
 
             let controls = row![
                 button(
@@ -1969,7 +2328,7 @@ impl KickApp {
                         .font(theme::FONT_MONO_BOLD)
                         .size(11)
                 )
-                .padding([6, 11])
+                .padding([6, 10])
                 .style(if self.paused {
                     theme::active_hud_button
                 } else {
@@ -1981,7 +2340,7 @@ impl KickApp {
                         .font(theme::FONT_MONO_BOLD)
                         .size(11)
                 )
-                .padding([6, 11])
+                .padding([6, 10])
                 .style(if self.muted {
                     theme::danger_button
                 } else {
@@ -1995,20 +2354,20 @@ impl KickApp {
                     .width(Length::Fixed(34.0)),
                 slider(0.0..=100.0, self.volume, Message::VolumeChanged)
                     .step(2.0)
-                    .width(Length::Fixed(128.0))
+                    .width(Length::Fixed(slider_w))
                     .style(theme::hud_slider),
                 Space::with_width(Length::Fill),
-                quality_pills,
+                quality_widget,
                 button(text("FULL").font(theme::FONT_MONO_BOLD).size(11))
-                    .padding([6, 10])
+                    .padding([6, 9])
                     .style(theme::hud_button)
                     .on_press(Message::ToggleFullscreen),
                 button(text("STOP").font(theme::FONT_MONO_BOLD).size(11))
-                    .padding([6, 12])
+                    .padding([6, 10])
                     .style(theme::danger_button)
                     .on_press(Message::StopPlayback),
             ]
-            .spacing(8)
+            .spacing(if compact_controls { 6 } else { 8 })
             .align_y(Alignment::Center);
 
             column![top_info, controls].spacing(10).into()
@@ -2027,15 +2386,15 @@ impl KickApp {
         };
 
         container(content)
-            .padding([12, 16])
-            .height(Length::Fixed(BOTTOM_BAR_HEIGHT))
+            .padding([10, 14])
+            .height(Length::Fixed(m.bottom_bar_h))
             .width(Length::Fill)
             .align_y(Alignment::Center)
             .style(theme::bar_style)
             .into()
     }
 
-    fn view_sidebar(&self) -> Element<'_, Message> {
+    fn view_sidebar(&self, width: f32) -> Element<'_, Message> {
         let tab_btn = |label: String, tab: SidebarTab| {
             let active = self.sidebar_tab == tab;
             button(text(label).font(theme::FONT_MONO_BOLD).size(11))
@@ -2067,7 +2426,7 @@ impl KickApp {
 
         container(column![tabs, horizontal_rule(1), body].spacing(10))
             .padding(12)
-            .width(Length::Fixed(SIDEBAR_WIDTH))
+            .width(Length::Fixed(width))
             .height(Length::Fill)
             .style(theme::sidebar_style)
             .into()
@@ -2092,15 +2451,20 @@ impl KickApp {
             .padding([3, 7])
             .style(theme::signal_badge_style(theme::SPECTRAL_CYAN)),
             Space::with_width(Length::Fill),
-            row![
-                container(Space::new(6, 6)).style(theme::signal_led_style(status_color, pulse)),
-                text(self.chat_status.to_uppercase())
-                    .font(theme::FONT_MONO_BOLD)
-                    .size(10)
-                    .color(status_color),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
+            button(
+                row![
+                    container(Space::new(6, 6)).style(theme::signal_led_style(status_color, pulse)),
+                    text(self.chat_status.to_uppercase())
+                        .font(theme::FONT_MONO_BOLD)
+                        .size(10)
+                        .color(status_color),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+            )
+            .padding([3, 7])
+            .style(theme::hud_button)
+            .on_press(Message::ReconnectChat),
         ]
         .align_y(Alignment::Center);
 
@@ -2745,6 +3109,27 @@ impl KickApp {
                 .font(theme::FONT_MONO)
                 .text_size(12)
                 .style(theme::hud_pick_list),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                text("DELAY CHAT:")
+                    .font(theme::FONT_MONO)
+                    .size(11)
+                    .color(theme::TEXT_SECONDARY)
+                    .width(Length::Fixed(96.0)),
+                pick_list(
+                    CHAT_DELAY_PRESETS.to_vec(),
+                    Some(self.config.chat_delay_secs),
+                    Message::SetChatDelay
+                )
+                .font(theme::FONT_MONO)
+                .text_size(12)
+                .style(theme::hud_pick_list),
+                text("SEG")
+                    .font(theme::FONT_MONO)
+                    .size(10)
+                    .color(theme::TEXT_MUTED),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
