@@ -38,7 +38,6 @@ use crate::telemetry::ScopeCanvas;
 
 const QUALITY_PRESETS: &[&str] = &["best", "1080p", "720p", "480p", "360p", "worst"];
 const CACHE_PRESETS: &[u32] = &[4, 8, 12, 20];
-const CHAT_DELAY_PRESETS: &[u8] = &[0, 2, 3, 4, 6, 8];
 const MAX_CHAT_MESSAGES: usize = 150;
 const MAX_CACHED_EMOTES: usize = 120;
 
@@ -152,7 +151,6 @@ struct KickApp {
     chat_connected: bool,
     chat_status: String,
     chat_messages: VecDeque<RenderedChatMessage>,
-    chat_delay_queue: VecDeque<(Instant, ChatMessage)>,
     chat_scroll_id: scrollable::Id,
     chat_autoscroll: bool,
     emote_set: EmoteSet,
@@ -227,7 +225,7 @@ enum Message {
     InsertEmote(String),
     SetDefaultQuality(String),
     SetCacheLimit(u32),
-    SetChatDelay(u8),
+    ToggleLowLatency(bool),
     ToggleNoOsc(bool),
     ToggleAudioOnly(bool),
     SyncLiveEdge,
@@ -295,7 +293,6 @@ impl KickApp {
                 chat_connected: false,
                 chat_status: "Sin chat".into(),
                 chat_messages: VecDeque::with_capacity(MAX_CHAT_MESSAGES),
-                chat_delay_queue: VecDeque::new(),
                 chat_scroll_id: scrollable::Id::unique(),
                 chat_autoscroll: true,
                 emote_set: EmoteSet::default(),
@@ -485,7 +482,6 @@ impl KickApp {
             handle.abort();
         }
         self.chat_rx = None;
-        self.chat_delay_queue.clear();
         self.chat_connected = false;
         self.chat_status = "Sin chat".into();
     }
@@ -659,6 +655,7 @@ impl KickApp {
                 let handle = Arc::clone(&self.player_handle);
                 let quality_pref = self.config.default_quality.clone();
                 let max_cache_mb = self.config.max_cache_mb;
+                let low_latency = self.config.low_latency;
                 let no_osc = self.config.no_osc;
                 let audio_only = self.config.audio_only;
                 let initial_volume = self.volume;
@@ -701,6 +698,7 @@ impl KickApp {
                         let profile = LowRamProfile {
                             demuxer_max_bytes_mib: max_cache_mb,
                             demuxer_max_back_bytes_mib: 1,
+                            low_latency,
                             disable_osc: no_osc,
                             audio_only,
                             initial_volume,
@@ -789,12 +787,16 @@ impl KickApp {
                     return Task::none();
                 };
                 active.selected_quality_idx = idx;
-                let ipc_path = active.ipc_path.clone();
+                self.paused = false;
+                let handle = Arc::clone(&self.player_handle);
                 let url = quality.url.clone();
 
                 Task::perform(
                     async move {
-                        let _ = MpvIpc::new(ipc_path).load_url(&url).await;
+                        if let Some(mpv) = handle.lock().await.as_ref() {
+                            let _ = mpv.switch_url(&url).await;
+                            let _ = mpv.ipc().set_pause(false).await;
+                        }
                     },
                     |_| Message::NoOp,
                 )
@@ -803,11 +805,28 @@ impl KickApp {
                 let Some(active) = &self.active else {
                     return Task::none();
                 };
+                let resuming = self.paused;
                 self.paused = !self.paused;
-                let ipc_path = active.ipc_path.clone();
+                let handle = Arc::clone(&self.player_handle);
+                let live_url = active
+                    .qualities
+                    .get(active.selected_quality_idx)
+                    .map(|q| q.url.clone())
+                    .or_else(|| active.info.playback_url.clone());
+
                 Task::perform(
                     async move {
-                        let _ = MpvIpc::new(ipc_path).toggle_pause().await;
+                        if let Some(mpv) = handle.lock().await.as_ref() {
+                            if resuming && mpv.lhls_proxy().is_some() {
+                                // Resuming an LHLS live stream: snap right back to the live edge.
+                                if let Some(url) = live_url {
+                                    let _ = mpv.switch_url(&url).await;
+                                }
+                                let _ = mpv.ipc().set_pause(false).await;
+                            } else {
+                                let _ = mpv.ipc().set_pause(!resuming).await;
+                            }
+                        }
                     },
                     |_| Message::NoOp,
                 )
@@ -1175,16 +1194,9 @@ impl KickApp {
                 self.config.save();
                 Task::none()
             }
-            Message::SetChatDelay(secs) => {
-                self.config.chat_delay_secs = secs;
+            Message::ToggleLowLatency(v) => {
+                self.config.low_latency = v;
                 self.config.save();
-                if secs == 0 {
-                    // Immediately flush any queued messages
-                    let now = Instant::now();
-                    for (release_at, _) in &mut self.chat_delay_queue {
-                        *release_at = now;
-                    }
-                }
                 Task::none()
             }
             Message::SyncLiveEdge => {
@@ -1199,12 +1211,15 @@ impl KickApp {
                 else {
                     return Task::none();
                 };
-                let ipc_path = active.ipc_path.clone();
+                let handle = Arc::clone(&self.player_handle);
                 self.paused = false;
                 self.status_message = Some("Sincronizando al vivo...".into());
                 Task::perform(
                     async move {
-                        let _ = MpvIpc::new(ipc_path).load_url(&url).await;
+                        if let Some(mpv) = handle.lock().await.as_ref() {
+                            let _ = mpv.switch_url(&url).await;
+                            let _ = mpv.ipc().set_pause(false).await;
+                        }
                     },
                     |_| Message::NoOp,
                 )
@@ -1234,7 +1249,6 @@ impl KickApp {
             }
             Message::ClearChat => {
                 self.chat_messages.clear();
-                self.chat_delay_queue.clear();
                 Task::none()
             }
             Message::ClientIdChanged(val) => {
@@ -1415,19 +1429,12 @@ impl KickApp {
                     }
                 }
 
-                let now = Instant::now();
-                let has_ready_delayed = self
-                    .chat_delay_queue
-                    .front()
-                    .is_some_and(|(release_at, _)| *release_at <= now);
-
-                if incoming.is_empty() && !has_ready_delayed {
+                if incoming.is_empty() {
                     return Task::none();
                 }
 
                 let mut tasks = Vec::new();
                 let mut got_new_msg = false;
-                let delay_secs = self.config.chat_delay_secs;
 
                 for ev in incoming {
                     match ev {
@@ -1440,30 +1447,9 @@ impl KickApp {
                             self.chat_status = reason;
                         }
                         ChatEvent::Message(msg) => {
-                            if delay_secs == 0 {
-                                got_new_msg = true;
-                                tasks.extend(self.push_chat_message(msg));
-                            } else {
-                                if self.chat_delay_queue.len() >= 250 {
-                                    self.chat_delay_queue.pop_front();
-                                }
-                                self.chat_delay_queue.push_back((
-                                    now + Duration::from_secs(u64::from(delay_secs)),
-                                    msg,
-                                ));
-                            }
-                        }
-                    }
-                }
-
-                while let Some((release_at, _)) = self.chat_delay_queue.front() {
-                    if *release_at <= now {
-                        if let Some((_, msg)) = self.chat_delay_queue.pop_front() {
                             got_new_msg = true;
                             tasks.extend(self.push_chat_message(msg));
                         }
-                    } else {
-                        break;
                     }
                 }
 
@@ -3116,27 +3102,12 @@ impl KickApp {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            row![
-                text("DELAY CHAT:")
-                    .font(theme::FONT_MONO)
-                    .size(11)
-                    .color(theme::TEXT_SECONDARY)
-                    .width(Length::Fixed(96.0)),
-                pick_list(
-                    CHAT_DELAY_PRESETS.to_vec(),
-                    Some(self.config.chat_delay_secs),
-                    Message::SetChatDelay
-                )
+            checkbox("BAJA LATENCIA (LHLS)", self.config.low_latency)
+                .on_toggle(Message::ToggleLowLatency)
+                .size(15)
+                .text_size(11)
                 .font(theme::FONT_MONO)
-                .text_size(12)
-                .style(theme::hud_pick_list),
-                text("SEG")
-                    .font(theme::FONT_MONO)
-                    .size(10)
-                    .color(theme::TEXT_MUTED),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
+                .style(theme::hud_checkbox),
             checkbox("SIN BARRA LUA DE MPV", self.config.no_osc)
                 .on_toggle(Message::ToggleNoOsc)
                 .size(15)

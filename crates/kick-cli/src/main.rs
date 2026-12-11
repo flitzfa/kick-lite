@@ -213,7 +213,7 @@ async fn cmd_play(
                         {
                             let target = &qualities[idx - 1];
                             println!("Switching quality -> {}...", target.label);
-                            if let Err(err) = player.ipc().load_url(&target.url).await {
+                            if let Err(err) = player.switch_url(&target.url).await {
                                 eprintln!("Failed to switch quality: {err}");
                             }
                         } else if !cmd.is_empty() {

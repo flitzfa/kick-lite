@@ -31,6 +31,12 @@ impl MpvIpc {
         Ok(())
     }
 
+    pub async fn set_pause(&self, paused: bool) -> Result<(), IpcError> {
+        self.send_command(json!(["set_property", "pause", paused]))
+            .await?;
+        Ok(())
+    }
+
     pub async fn toggle_mute(&self) -> Result<(), IpcError> {
         self.send_command(json!(["cycle", "mute"])).await?;
         Ok(())
@@ -59,6 +65,12 @@ impl MpvIpc {
         Ok(())
     }
 
+    pub async fn set_speed(&self, speed: f64) -> Result<(), IpcError> {
+        self.send_command(json!(["set_property", "speed", speed.clamp(0.5, 2.0)]))
+            .await?;
+        Ok(())
+    }
+
     /// Seamlessly switches stream quality/URL without restarting mpv.
     pub async fn load_url(&self, url: &str) -> Result<(), IpcError> {
         self.send_command(json!(["loadfile", url, "replace"]))
@@ -69,6 +81,18 @@ impl MpvIpc {
     pub async fn get_property(&self, name: &str) -> Result<Value, IpcError> {
         let resp = self.send_command(json!(["get_property", name])).await?;
         Ok(resp.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    pub async fn get_property_f64(&self, name: &str) -> Result<f64, IpcError> {
+        let val = self.get_property(name).await?;
+        val.as_f64()
+            .ok_or_else(|| IpcError::Mpv(format!("property '{name}' is not a number")))
+    }
+
+    pub async fn get_property_bool(&self, name: &str) -> Result<bool, IpcError> {
+        let val = self.get_property(name).await?;
+        val.as_bool()
+            .ok_or_else(|| IpcError::Mpv(format!("property '{name}' is not a bool")))
     }
 
     pub async fn quit(&self) -> Result<(), IpcError> {

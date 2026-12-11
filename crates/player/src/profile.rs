@@ -143,6 +143,8 @@ fn is_in_path(exe: &str) -> bool {
 impl LowRamProfile {
     /// Builds mpv arguments tuned for minimal RAM usage and low-latency HLS streaming.
     pub fn build_args(&self, stream_url: &str, ipc_path: &str) -> Vec<String> {
+        let is_local_lhls = stream_url.starts_with("http://127.0.0.1:");
+
         let mut args = vec![
             // Avoid loading heavy user config, scripts, or shaders.
             "--no-config".to_string(),
@@ -161,16 +163,17 @@ impl LowRamProfile {
             "--cscale=bilinear".to_string(),
             "--dither=no".to_string(),
             "--deband=no".to_string(),
-            // Rock-solid A/V sync + low-latency live edge for HLS streams.
-            // `live_start_index=-1` starts on the newest HLS segment instead of FFmpeg's default -3
-            // (cuts ~6-10s of startup lag without enabling `--profile=low-latency` A/V drift).
+            // Rock-solid A/V sync + pitch-corrected elastic live catch-up.
             "--video-sync=audio".to_string(),
             "--autosync=30".to_string(),
             "--framedrop=vo".to_string(),
-            "--demuxer-lavf-o=live_start_index=-1,http_persistent=1".to_string(),
+            "--audio-pitch-correction=yes".to_string(),
             "--cache=yes".to_string(),
             "--cache-pause=yes".to_string(),
-            "--cache-pause-wait=0.5".to_string(),
+            format!(
+                "--cache-pause-wait={}",
+                if self.low_latency { "0.35" } else { "1" }
+            ),
             format!(
                 "--cache-secs={}",
                 if self.low_latency { 2 } else { self.cache_secs.max(8) }
@@ -182,7 +185,7 @@ impl LowRamProfile {
             ),
             format!(
                 "--demuxer-readahead-secs={}",
-                if self.low_latency { "1.5" } else { "4" }
+                if self.low_latency { "1" } else { "4" }
             ),
             // Keep UI responsive immediately while stream connects.
             "--force-window=immediate".to_string(),
@@ -190,6 +193,14 @@ impl LowRamProfile {
             "--msg-level=all=warn".to_string(),
             format!("--input-ipc-server={ipc_path}"),
         ];
+
+        if is_local_lhls {
+            // Fast MPEG-TS probing on our local LHLS prefetch feeder (avoids FFmpeg's 5s probe wait).
+            args.push("--demuxer-lavf-probesize=262144".to_string());
+            args.push("--demuxer-lavf-analyzeduration=0.5".to_string());
+        } else {
+            args.push("--demuxer-lavf-o=live_start_index=-1,http_persistent=1".to_string());
+        }
 
         #[cfg(windows)]
         {
