@@ -106,30 +106,36 @@ impl<Message> canvas::Program<Message> for ScopeCanvas {
         frame.fill(&Path::circle(p_a, 2.5), theme::SPECTRAL_CYAN);
         frame.fill(&Path::circle(p_b, 2.0), theme::SPECTRAL_GREEN);
 
-        // 5. Multi-layer spectral harmonic waveforms across viewport
+        // 5. Multi-layer spectral harmonic waveforms flowing continuously edge-to-edge
         let amp_scale = if self.audio_active { 1.35 } else { 0.95 };
-        let base_amp = (h * 0.24).clamp(16.0, 48.0) * amp_scale;
+        let base_amp = (h * 0.25).clamp(16.0, 48.0) * amp_scale;
 
         let layers: &[(Color, f32, f32, f32, f32)] = &[
-            (Color { a: 0.45, ..theme::SPECTRAL_COBALT }, 1.15, 0.9, 1.4, 1.0),
-            (Color { a: 0.40, ..theme::SPECTRAL_MAGENTA }, 1.65, -1.25, 0.7, 1.0),
-            (Color { a: 0.65, ..theme::SPECTRAL_GREEN }, 2.1, 1.55, 0.0, 1.2),
-            (Color { a: 0.92, ..theme::SPECTRAL_CYAN }, 1.45, 2.0, 2.1, 1.5),
+            (Color { a: 0.45, ..theme::SPECTRAL_COBALT }, 1.35, 1.1, 1.4, 1.0),
+            (Color { a: 0.42, ..theme::SPECTRAL_MAGENTA }, 1.85, -1.4, 0.7, 1.0),
+            (Color { a: 0.65, ..theme::SPECTRAL_GREEN }, 2.25, 1.7, 0.0, 1.2),
+            (Color { a: 0.92, ..theme::SPECTRAL_CYAN }, 1.65, 2.2, 2.1, 1.5),
         ];
 
         let step = 8.0_f32;
         for &(color, freq, speed, phase, stroke_w) in layers {
+            let breathe = 0.82 + 0.18 * (t * 0.85 + phase).sin();
             let path = Path::new(|b| {
                 let mut px = 16.0;
                 let mut first = true;
                 while px <= w - 16.0 {
                     let norm = ((px - 16.0) / (w - 32.0).max(1.0)).clamp(0.0, 1.0);
-                    let env = (norm * std::f32::consts::PI).sin().max(0.0).powf(1.4);
+                    // Gentle edge taper (never collapses to flat static lines at the ends)
+                    let edge_l = (norm / 0.06).clamp(0.0, 1.0);
+                    let edge_r = ((1.0 - norm) / 0.06).clamp(0.0, 1.0);
+                    let env = (0.35 + 0.65 * (norm * std::f32::consts::PI).sin().max(0.0))
+                        * edge_l.min(edge_r);
                     let w1 = (norm * freq * std::f32::consts::TAU + t * speed + phase).sin();
-                    let w2 = (norm * (freq * 2.3) * std::f32::consts::TAU - t * (speed * 0.7))
+                    let w2 = (norm * (freq * 2.15) * std::f32::consts::TAU - t * (speed * 0.85)
+                        + phase * 0.5)
                         .cos()
-                        * 0.35;
-                    let py = cy + (w1 + w2) * base_amp * env;
+                        * 0.42;
+                    let py = cy + (w1 + w2) * base_amp * env * breathe;
                     if first {
                         b.move_to(Point::new(px, py));
                         first = false;

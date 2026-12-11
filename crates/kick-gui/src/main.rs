@@ -16,7 +16,9 @@ use iced::widget::{
     Column, Row, Space, button, canvas, checkbox, column, container, horizontal_rule, image,
     mouse_area, pick_list, row, scrollable, slider, stack, text, text_input,
 };
-use iced::{Alignment, Element, Event, Length, Size, Subscription, Task, Theme, clipboard, window};
+use iced::{
+    Alignment, Element, Event, Length, Point, Size, Subscription, Task, Theme, clipboard, window,
+};
 use kick_api::oauth::{
     OAUTH_REDIRECT_URI, OAuthError, OAuthTokens, refresh_access_token, run_oauth_login,
     send_chat_message,
@@ -126,6 +128,7 @@ struct KickApp {
     config: AppConfig,
     channel_input: String,
     loading: bool,
+    loading_target: Option<String>,
     status_message: Option<String>,
     error_message: Option<String>,
     active: Option<ActiveStream>,
@@ -145,6 +148,7 @@ struct KickApp {
     volume: f64,
     video_zoom: f64,
     ctrl_pressed: bool,
+    cursor_pos: Point,
     // Chat + 7TV state
     chat_rx: Option<mpsc::UnboundedReceiver<ChatEvent>>,
     chat_task: Option<JoinHandle<()>>,
@@ -197,6 +201,7 @@ enum Message {
     ToggleFullscreen,
     ExitFullscreen,
     ModifiersChanged(keyboard::Modifiers),
+    CursorMoved(Point),
     MouseWheel(f32),
     ResetZoom,
     RefreshMetadataTick,
@@ -269,6 +274,7 @@ impl KickApp {
                 config,
                 channel_input: String::new(),
                 loading: false,
+                loading_target: None,
                 status_message: Some("Ingresá un canal de Kick arriba para empezar.".into()),
                 error_message: None,
                 active: None,
@@ -288,6 +294,7 @@ impl KickApp {
                 volume: saved_volume,
                 video_zoom: 0.0,
                 ctrl_pressed: false,
+                cursor_pos: Point::ORIGIN,
                 chat_rx: None,
                 chat_task: None,
                 chat_connected: false,
@@ -357,6 +364,9 @@ impl KickApp {
                 modifiers,
                 ..
             }) if modifiers.control() && c.as_str() == "0" => Some(Message::ResetZoom),
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                Some(Message::CursorMoved(position))
+            }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
                 let dy = match delta {
                     ScrollDelta::Lines { y, .. } => y,
@@ -390,7 +400,8 @@ impl KickApp {
 
         if !self.fullscreen {
             let m = self.layout_metrics();
-            let scope_visible = self.active.is_none()
+            let scope_visible = self.loading
+                || self.active.is_none()
                 || self.active.as_ref().is_some_and(|a| a.audio_only);
             let tick_ms = if scope_visible {
                 // Smooth ~50 FPS on the compact 116px banner across all tabs (~44 MiB RAM).
@@ -475,6 +486,14 @@ impl KickApp {
         let w = (logical_w * sf).round() as i32;
         let h = (logical_h * sf).round() as i32;
         host.set_bounds(x, y, w, h);
+    }
+
+    fn reset_chat_state(&mut self) {
+        self.disconnect_chat();
+        self.chat_messages.clear();
+        self.emote_set = EmoteSet::default();
+        self.emote_picker_open = false;
+        self.chat_send_error = None;
     }
 
     fn disconnect_chat(&mut self) {
@@ -643,9 +662,12 @@ impl KickApp {
 
                 self.channel_input = target.clone();
                 self.loading = true;
+                self.loading_target = Some(target.clone());
                 self.error_message = None;
                 self.status_message = Some(format!("Cargando '{target}' y 7TV..."));
                 self.sidebar_tab = SidebarTab::Chat;
+                self.reset_chat_state();
+                self.chat_status = "Conectando...".into();
 
                 if let Some(host) = &self.video_host {
                     host.set_visible(false);
@@ -735,6 +757,7 @@ impl KickApp {
             }
             Message::StreamLoaded(result) => {
                 self.loading = false;
+                self.loading_target = None;
                 match result {
                     Ok((stream, emote_set)) => {
                         self.ram_monitor.set_player_pid(stream.pid);
@@ -889,13 +912,23 @@ impl KickApp {
                 self.ctrl_pressed = mods.control();
                 Task::none()
             }
+            Message::CursorMoved(pos) => {
+                self.cursor_pos = pos;
+                Task::none()
+            }
             Message::MouseWheel(dy) => {
-                if !self.fullscreen && !self.layout_metrics().is_mini {
-                    return Task::none();
-                }
                 let Some(active) = &self.active else {
                     return Task::none();
                 };
+                let m = self.layout_metrics();
+                let over_video = self.fullscreen
+                    || (self.cursor_pos.x >= 0.0
+                        && self.cursor_pos.x < m.left_stage_w
+                        && self.cursor_pos.y >= m.top_bar_h
+                        && self.cursor_pos.y < (self.window_size.height - m.bottom_bar_h));
+                if !over_video {
+                    return Task::none();
+                }
                 let ipc_path = active.ipc_path.clone();
                 let step = if dy > 0.0 { 1.0 } else { -1.0 };
 
@@ -990,7 +1023,9 @@ impl KickApp {
                 )
             }
             Message::StopPlayback => {
-                self.disconnect_chat();
+                self.loading = false;
+                self.loading_target = None;
+                self.reset_chat_state();
                 if let Some(host) = &self.video_host {
                     host.set_visible(false);
                 }
@@ -1467,13 +1502,18 @@ impl KickApp {
                 Task::none()
             }
             Message::RamTick => {
+                let mut stream_ended = false;
                 if self.active.is_some()
                     && let Ok(mut guard) = self.player_handle.try_lock()
                     && let Some(mpv) = guard.as_mut()
                     && !mpv.is_running()
                 {
                     *guard = None;
+                    stream_ended = true;
+                }
+                if stream_ended {
                     self.active = None;
+                    self.reset_chat_state();
                     self.ram_monitor.set_player_pid(None);
                     if let Some(host) = &self.video_host {
                         host.set_visible(false);
@@ -1686,6 +1726,69 @@ impl KickApp {
 
     fn view_left_stage(&self, m: LayoutMetrics) -> Element<'_, Message> {
         let elapsed_s = self.anim_elapsed_ms as f32 / 1000.0;
+
+        if self.loading {
+            let target = self
+                .loading_target
+                .as_deref()
+                .unwrap_or("CANAL")
+                .to_uppercase();
+            let dots = match (self.anim_elapsed_ms / 280) % 4 {
+                0 => "",
+                1 => ".",
+                2 => "..",
+                _ => "...",
+            };
+            let pulse = 0.45 + 0.55 * (elapsed_s * 5.0).sin().abs();
+
+            let scope = canvas(ScopeCanvas {
+                elapsed_s,
+                audio_active: true,
+            })
+            .width(Length::Fill)
+            .height(Length::Fixed(116.0));
+
+            let banner = container(scope).width(Length::Fill).style(theme::bar_style);
+
+            let card = container(
+                container(
+                    column![
+                        row![
+                            container(Space::new(8, 8))
+                                .style(theme::signal_led_style(theme::SPECTRAL_CYAN, pulse)),
+                            text(format!("SYNC // CONECTANDO{dots}"))
+                                .font(theme::FONT_MONO_BOLD)
+                                .size(11)
+                                .color(theme::SPECTRAL_CYAN),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        text(target)
+                            .font(theme::FONT_MONO_BOLD)
+                            .size(24)
+                            .color(theme::TEXT_PRIMARY),
+                        text("RESOLVIENDO STREAM LHLS + EMOTES 7TV")
+                            .font(theme::FONT_MONO)
+                            .size(11)
+                            .color(theme::TEXT_SECONDARY),
+                    ]
+                    .spacing(10)
+                    .align_x(Alignment::Center),
+                )
+                .padding([22, 34])
+                .style(theme::module_card_style),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(theme::video_stage_style);
+
+            return column![banner, card]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
 
         if let Some(active) = &self.active {
             let video_viewport: Element<'_, Message> = if active.audio_only {
