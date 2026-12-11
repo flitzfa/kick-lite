@@ -746,17 +746,9 @@ impl KickApp {
                         self.emote_picker_open = false;
                         self.chat_messages.clear();
 
-                        if let Some(host) = &self.video_host {
-                            self.sync_video_bounds();
-                            host.set_visible(!stream.audio_only);
-                        }
-
-                        if let Some(chatroom_id) = stream.info.chatroom_id {
-                            self.connect_chat(stream.info.channel_id, chatroom_id);
-                        } else {
-                            self.disconnect_chat();
-                            self.chat_status = "Chat no disponible".into();
-                        }
+                        let audio_only = stream.audio_only;
+                        let channel_id = stream.info.channel_id;
+                        let chatroom_id = stream.info.chatroom_id;
 
                         self.status_message = None;
                         self.error_message = None;
@@ -764,6 +756,18 @@ impl KickApp {
                         self.muted = false;
                         self.video_zoom = 0.0;
                         self.active = Some(stream);
+
+                        if let Some(host) = &self.video_host {
+                            self.sync_video_bounds();
+                            host.set_visible(!audio_only);
+                        }
+
+                        if let Some(chatroom_id) = chatroom_id {
+                            self.connect_chat(channel_id, chatroom_id);
+                        } else {
+                            self.disconnect_chat();
+                            self.chat_status = "Chat no disponible".into();
+                        }
                     }
                     Err(err) => {
                         self.ram_monitor.set_player_pid(None);
