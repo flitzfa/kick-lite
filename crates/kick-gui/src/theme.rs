@@ -95,6 +95,27 @@ pub fn video_stage_style(_theme: &Theme) -> container::Style {
     }
 }
 
+/// Workaround for `iced_tiny_skia 0.13.0` `Item::Group` damage bug (where `group_bounds` in local
+/// coords is intersected with transformed window coords, freezing the bottom `TOP_BAR_HEIGHT` px
+/// of translated canvases). An invisible sub-1/255 float delta on the enclosing quad forces exact
+/// full-rect repainting every frame with zero visual difference.
+pub fn scope_banner_style(parity: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(Color::from_rgb(
+            0.0,
+            0.0,
+            if parity { 0.0001 } else { 0.0 },
+        ))),
+        border: Border {
+            color: BORDER_HAIRLINE,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        text_color: Some(TEXT_PRIMARY),
+        ..Default::default()
+    }
+}
+
 pub fn sidebar_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(BG_PANEL)),

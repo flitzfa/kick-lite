@@ -164,6 +164,7 @@ struct KickApp {
     has_animated_emotes: bool,
     anim_start: Instant,
     anim_elapsed_ms: u64,
+    anim_frame: u64,
     // OAuth & chat sending state
     auth_in_progress: bool,
     auth_status: Option<String>,
@@ -309,6 +310,7 @@ impl KickApp {
                 has_animated_emotes: false,
                 anim_start: Instant::now(),
                 anim_elapsed_ms: 0,
+                anim_frame: 0,
                 auth_in_progress: false,
                 auth_status: None,
                 chat_input: String::new(),
@@ -1499,6 +1501,7 @@ impl KickApp {
             }
             Message::AnimTick => {
                 self.anim_elapsed_ms = self.anim_start.elapsed().as_millis() as u64;
+                self.anim_frame = self.anim_frame.wrapping_add(1);
                 Task::none()
             }
             Message::RamTick => {
@@ -1748,7 +1751,9 @@ impl KickApp {
             .width(Length::Fill)
             .height(Length::Fixed(116.0));
 
-            let banner = container(scope).width(Length::Fill).style(theme::bar_style);
+            let banner = container(scope)
+                .width(Length::Fill)
+                .style(theme::scope_banner_style((self.anim_frame & 1) == 1));
 
             let card = container(
                 container(
@@ -1856,10 +1861,15 @@ impl KickApp {
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center);
 
-                stack![scope, hud_corners, overlay]
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into()
+                container(
+                    stack![scope, hud_corners, overlay]
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::scope_banner_style((self.anim_frame & 1) == 1))
+                .into()
             } else {
                 mouse_area(
                     container(Space::with_width(Length::Fill))
@@ -1926,7 +1936,7 @@ impl KickApp {
                 .height(Length::Fixed(116.0)),
         )
         .width(Length::Fill)
-        .style(theme::bar_style);
+        .style(theme::scope_banner_style((self.anim_frame & 1) == 1));
 
         // 2. Full-width live stream cards grid
         let mut body = Column::new().spacing(14).padding([16, 20]);

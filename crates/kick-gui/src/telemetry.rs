@@ -25,7 +25,14 @@ impl<Message> canvas::Program<Message> for ScopeCanvas {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
+        // Workaround for upstream `iced_tiny_skia 0.13.0` bug (`lib.rs:158` & `layer.rs:233`):
+        // `Frame::new` stores `clip_bounds` at `(0, 0, size)` without the canvas's `(bounds.x, bounds.y)`
+        // offset, then intersects untransformed `clip_bounds` against transformed window coords,
+        // slicing off the bottom `bounds.y` pixels of any canvas below the top bar. Expanding the
+        // frame clip size by `(bounds.x, bounds.y)` while drawing strictly within `bounds.size()`
+        // makes both damage tracking and `clip_mask` cover 100% of the canvas.
+        let clip_size = iced::Size::new(bounds.x + bounds.width, bounds.y + bounds.height);
+        let mut frame = Frame::new(renderer, clip_size);
         let w = bounds.width;
         let h = bounds.height;
         if w < 32.0 || h < 32.0 {
