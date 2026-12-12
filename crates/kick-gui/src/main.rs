@@ -17,7 +17,7 @@ use iced::widget::{
     mouse_area, pick_list, row, scrollable, slider, stack, text, text_input,
 };
 use iced::{
-    Alignment, Element, Event, Length, Point, Size, Subscription, Task, Theme, clipboard, window,
+    Alignment, Element, Event, Length, Size, Subscription, Task, Theme, clipboard, window,
 };
 use kick_api::oauth::{
     OAUTH_REDIRECT_URI, OAuthError, OAuthTokens, refresh_access_token, run_oauth_login,
@@ -148,7 +148,7 @@ struct KickApp {
     volume: f64,
     video_zoom: f64,
     ctrl_pressed: bool,
-    cursor_pos: Point,
+    video_hovered: bool,
     // Chat + 7TV state
     chat_rx: Option<mpsc::UnboundedReceiver<ChatEvent>>,
     chat_task: Option<JoinHandle<()>>,
@@ -205,7 +205,7 @@ enum Message {
     ToggleFullscreen,
     ExitFullscreen,
     ModifiersChanged(keyboard::Modifiers),
-    CursorMoved(Point),
+    VideoHovered(bool),
     MouseWheel(f32),
     ResetZoom,
     RefreshMetadataTick,
@@ -305,7 +305,7 @@ impl KickApp {
                 volume: saved_volume,
                 video_zoom: 0.0,
                 ctrl_pressed: false,
-                cursor_pos: Point::ORIGIN,
+                video_hovered: false,
                 chat_rx: None,
                 chat_task: None,
                 chat_connected: false,
@@ -379,20 +379,6 @@ impl KickApp {
                 modifiers,
                 ..
             }) if modifiers.control() && c.as_str() == "0" => Some(Message::ResetZoom),
-            Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                Some(Message::CursorMoved(position))
-            }
-            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                let dy = match delta {
-                    ScrollDelta::Lines { y, .. } => y,
-                    ScrollDelta::Pixels { y, .. } => y / 40.0,
-                };
-                if dy.abs() > 0.01 {
-                    Some(Message::MouseWheel(dy))
-                } else {
-                    None
-                }
-            }
             _ => None,
         });
 
@@ -402,6 +388,26 @@ impl KickApp {
             // Refresh favorite & history live thumbnails every 10 minutes
             iced::time::every(Duration::from_secs(600)).map(|_| Message::RefreshPreviewsTick),
         ];
+
+        // Only intercept mouse wheel when hovering over an active video (or in fullscreen).
+        // Zero per-pixel CursorMoved overhead and zero interference with FAVS/SYS/CHAT scrolling!
+        if self.active.is_some() && (self.fullscreen || self.video_hovered) {
+            let wheel_events = iced::event::listen_with(|event, _status, _id| match event {
+                Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                    let dy = match delta {
+                        ScrollDelta::Lines { y, .. } => y,
+                        ScrollDelta::Pixels { y, .. } => y / 40.0,
+                    };
+                    if dy.abs() > 0.01 {
+                        Some(Message::MouseWheel(dy))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            });
+            subs.push(wheel_events);
+        }
 
         if self.active.is_some() {
             subs.push(
@@ -419,8 +425,8 @@ impl KickApp {
                 || self.active.is_none()
                 || self.active.as_ref().is_some_and(|a| a.audio_only);
             let tick_ms = if scope_visible {
-                // Smooth ~50 FPS on the compact 116px banner across all tabs (~44 MiB RAM).
-                20
+                // Smooth ~30 FPS on the compact 116px banner (keeps tiny-skia CPU low so scrolling stays 100% fluid).
+                33
             } else if m.is_mini {
                 350
             } else if self.has_animated_emotes
@@ -927,21 +933,15 @@ impl KickApp {
                 self.ctrl_pressed = mods.control();
                 Task::none()
             }
-            Message::CursorMoved(pos) => {
-                self.cursor_pos = pos;
+            Message::VideoHovered(hovered) => {
+                self.video_hovered = hovered;
                 Task::none()
             }
             Message::MouseWheel(dy) => {
                 let Some(active) = &self.active else {
                     return Task::none();
                 };
-                let m = self.layout_metrics();
-                let over_video = self.fullscreen
-                    || (self.cursor_pos.x >= 0.0
-                        && self.cursor_pos.x < m.left_stage_w
-                        && self.cursor_pos.y >= m.top_bar_h
-                        && self.cursor_pos.y < (self.window_size.height - m.bottom_bar_h));
-                if !over_video {
+                if !self.fullscreen && !self.video_hovered {
                     return Task::none();
                 }
                 let ipc_path = active.ipc_path.clone();
@@ -1040,6 +1040,7 @@ impl KickApp {
             Message::StopPlayback => {
                 self.loading = false;
                 self.loading_target = None;
+                self.video_hovered = false;
                 self.reset_chat_state();
                 if let Some(host) = &self.video_host {
                     host.set_visible(false);
@@ -1550,6 +1551,7 @@ impl KickApp {
                 }
                 if stream_ended {
                     self.active = None;
+                    self.video_hovered = false;
                     self.reset_chat_state();
                     self.ram_monitor.set_player_pid(None);
                     if let Some(host) = &self.video_host {
@@ -1895,14 +1897,18 @@ impl KickApp {
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center);
 
-                container(
-                    stack![scope, hud_corners, overlay]
-                        .width(Length::Fill)
-                        .height(Length::Fill),
+                mouse_area(
+                    container(
+                        stack![scope, hud_corners, overlay]
+                            .width(Length::Fill)
+                            .height(Length::Fill),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(theme::scope_banner_style((self.anim_frame & 1) == 1)),
                 )
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(theme::scope_banner_style((self.anim_frame & 1) == 1))
+                .on_enter(Message::VideoHovered(true))
+                .on_exit(Message::VideoHovered(false))
                 .into()
             } else {
                 mouse_area(
@@ -1912,6 +1918,8 @@ impl KickApp {
                         .style(theme::video_stage_style),
                 )
                 .on_press(Message::VideoClicked)
+                .on_enter(Message::VideoHovered(true))
+                .on_exit(Message::VideoHovered(false))
                 .into()
             };
 
