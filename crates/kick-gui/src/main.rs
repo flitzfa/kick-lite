@@ -168,6 +168,9 @@ struct KickApp {
     // OAuth & chat sending state
     auth_in_progress: bool,
     auth_status: Option<String>,
+    oauth_setup_open: bool,
+    redirect_copied: bool,
+    advanced_import_open: bool,
     chat_input: String,
     chat_sending: bool,
     chat_send_error: Option<String>,
@@ -241,6 +244,9 @@ enum Message {
     ClientIdChanged(String),
     ClientSecretChanged(String),
     CopyRedirectUri,
+    OpenExternalUrl(String),
+    ToggleOAuthSetup,
+    ToggleAdvancedImport,
     StartOAuthLogin,
     OAuthFinished(Result<OAuthTokens, String>),
     LogoutOAuth,
@@ -287,7 +293,11 @@ impl KickApp {
                 fullscreen: false,
                 last_video_click: None,
                 sidebar_open: true,
-                sidebar_tab: SidebarTab::Chat,
+                sidebar_tab: match std::env::var("KICK_LITE_START_TAB").ok().as_deref() {
+                    Some("sys") => SidebarTab::Settings,
+                    Some("favs") => SidebarTab::Favorites,
+                    _ => SidebarTab::Chat,
+                },
                 ram_monitor,
                 ram_snapshot,
                 paused: false,
@@ -313,6 +323,9 @@ impl KickApp {
                 anim_frame: 0,
                 auth_in_progress: false,
                 auth_status: None,
+                oauth_setup_open: std::env::var("KICK_LITE_EXPAND_SYS").is_ok(),
+                redirect_copied: false,
+                advanced_import_open: std::env::var("KICK_LITE_EXPAND_SYS").is_ok(),
                 chat_input: String::new(),
                 chat_sending: false,
                 chat_send_error: None,
@@ -1109,16 +1122,23 @@ impl KickApp {
                 let raw = self.import_bulk_input.clone();
                 let mut added = 0usize;
                 for token in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
-                    if let Ok(slug) = normalize_slug(token)
+                    let clean = token.trim().trim_start_matches('@').trim_end_matches('/');
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    if let Ok(slug) = normalize_slug(clean)
                         && self.config.add_favorite(&slug)
                     {
                         added += 1;
                     }
                 }
                 self.import_bulk_input.clear();
-                self.import_status = Some(format!(
-                    "Se agregaron {added} canales nuevos a Favoritos."
-                ));
+                self.import_status = Some(if added > 0 {
+                    format!("Se agregaron {added} canal(es) nuevos a Favoritos.")
+                } else {
+                    "No se encontraron canales nuevos (ya estaban o el formato no es válido)."
+                        .into()
+                });
                 if added > 0 {
                     return Task::done(Message::RefreshPreviewsTick);
                 }
@@ -1299,8 +1319,21 @@ impl KickApp {
                 Task::none()
             }
             Message::CopyRedirectUri => {
-                self.auth_status = Some("Redirect URI copiada al portapapeles.".into());
+                self.redirect_copied = true;
+                self.auth_status = Some("Redirect URL copiada al portapapeles.".into());
                 clipboard::write(OAUTH_REDIRECT_URI.to_string())
+            }
+            Message::OpenExternalUrl(url) => {
+                open_external_url(&url);
+                Task::none()
+            }
+            Message::ToggleOAuthSetup => {
+                self.oauth_setup_open = !self.oauth_setup_open;
+                Task::none()
+            }
+            Message::ToggleAdvancedImport => {
+                self.advanced_import_open = !self.advanced_import_open;
+                Task::none()
             }
             Message::StartOAuthLogin => {
                 if self.auth_in_progress {
@@ -1326,6 +1359,7 @@ impl KickApp {
                             .unwrap_or_else(|| "tu cuenta".to_string());
                         self.config.oauth_tokens = Some(tokens);
                         self.config.save();
+                        self.oauth_setup_open = false;
                         self.auth_status = Some(format!("Sesión iniciada como @{who}."));
                     }
                     Err(err) => {
@@ -3133,46 +3167,6 @@ impl KickApp {
         let quality_options: Vec<String> = QUALITY_PRESETS.iter().map(|s| s.to_string()).collect();
         let cache_options: Vec<u32> = CACHE_PRESETS.to_vec();
 
-        let auth_controls: Element<'_, Message> = if let Some(tokens) = &self.config.oauth_tokens {
-            let label = tokens
-                .username
-                .as_deref()
-                .map(|u| format!("AUTH // @{}", u.to_uppercase()))
-                .unwrap_or_else(|| "AUTH // SESIÓN ACTIVA".to_string());
-
-            column![
-                container(text(label).font(theme::FONT_MONO_BOLD).size(11))
-                    .padding([6, 10])
-                    .style(theme::signal_badge_style(theme::SPECTRAL_GREEN)),
-                button(text("CERRAR SESIÓN").font(theme::FONT_MONO_BOLD).size(11))
-                    .padding([8, 12])
-                    .style(theme::danger_button)
-                    .on_press(Message::LogoutOAuth),
-            ]
-            .spacing(8)
-            .into()
-        } else {
-            let can_login = !self.auth_in_progress
-                && !self.config.kick_client_id.trim().is_empty()
-                && !self.config.kick_client_secret.trim().is_empty();
-
-            button(
-                text(if self.auth_in_progress {
-                    "ESPERANDO NAVEGADOR..."
-                } else {
-                    "INICIAR SESIÓN CON KICK"
-                })
-                .font(theme::FONT_MONO_BOLD)
-                .size(12)
-                .align_x(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding([9, 14])
-            .style(theme::primary_button)
-            .on_press_maybe(can_login.then_some(Message::StartOAuthLogin))
-            .into()
-        };
-
         let mut content = column![
             text("SYS // PERFIL LOW-RAM")
                 .font(theme::FONT_MONO_BOLD)
@@ -3236,55 +3230,226 @@ impl KickApp {
             Space::with_height(6),
             horizontal_rule(1),
             Space::with_height(4),
-            text("AUTH // KICK OAUTH OFICIAL")
+            text("CUENTA // CHAT DE KICK")
                 .font(theme::FONT_MONO_BOLD)
                 .size(12)
                 .color(theme::SPECTRAL_CYAN),
-            text("Kick → Settings → Developer (scopes: user:read, chat:write):")
-                .size(12)
-                .color(theme::TEXT_MUTED),
-            row![
-                container(
-                    text(OAUTH_REDIRECT_URI)
+        ]
+        .spacing(10)
+        .padding(iced::Padding::new(6.0).right(10.0));
+
+        // --- Guided OAuth Section (collapsed cleanly when already connected!) ---
+        let is_logged_in = self.config.oauth_tokens.is_some();
+        let show_wizard = !is_logged_in || self.oauth_setup_open;
+
+        if let Some(tokens) = &self.config.oauth_tokens {
+            let label = tokens
+                .username
+                .as_deref()
+                .map(|u| format!("CONECTADO // @{}", u.to_uppercase()))
+                .unwrap_or_else(|| "CONECTADO // SESIÓN ACTIVA".to_string());
+
+            content = content
+                .push(
+                    row![
+                        container(text(label).font(theme::FONT_MONO_BOLD).size(11))
+                            .padding([6, 10])
+                            .width(Length::Fill)
+                            .style(theme::signal_badge_style(theme::SPECTRAL_GREEN)),
+                        button(text("SALIR").font(theme::FONT_MONO_BOLD).size(11))
+                            .padding([6, 10])
+                            .style(theme::danger_button)
+                            .on_press(Message::LogoutOAuth),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .push(
+                    button(
+                        text(if self.oauth_setup_open {
+                            "v OCULTAR CONFIGURACIÓN DE APP"
+                        } else {
+                            "> EDITAR CREDENCIALES DE KICK"
+                        })
                         .font(theme::FONT_MONO)
                         .size(10)
-                        .color(theme::SPECTRAL_YELLOW)
-                )
-                .padding([6, 8])
-                .width(Length::Fill)
-                .style(theme::telemetry_box_style),
-                button(text("COPIAR").font(theme::FONT_MONO_BOLD).size(10))
-                    .padding([6, 9])
+                        .color(theme::TEXT_MUTED),
+                    )
+                    .padding([5, 8])
+                    .width(Length::Fill)
                     .style(theme::hud_button)
-                    .on_press(Message::CopyRedirectUri),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-            text("CLIENT ID")
-                .font(theme::FONT_MONO)
-                .size(10)
-                .color(theme::TEXT_SECONDARY),
-            text_input("Pegá tu Client ID...", &self.config.kick_client_id)
-                .font(theme::FONT_MONO)
-                .on_input(Message::ClientIdChanged)
-                .padding([7, 10])
-                .size(12)
-                .style(theme::hud_input),
-            text("CLIENT SECRET")
-                .font(theme::FONT_MONO)
-                .size(10)
-                .color(theme::TEXT_SECONDARY),
-            text_input("Pegá tu Client Secret...", &self.config.kick_client_secret)
+                    .on_press(Message::ToggleOAuthSetup),
+                );
+        } else {
+            content = content.push(
+                text("Vinculá tu cuenta en 3 pasos rápidos para escribir en el chat (100% local, sin servidores externos):")
+                    .size(12)
+                    .color(theme::TEXT_MUTED),
+            );
+        }
+
+        if show_wizard {
+            let step_1 = container(
+                column![
+                    row![
+                        container(text("PASO 1").font(theme::FONT_MONO_BOLD).size(9))
+                            .padding([2, 6])
+                            .style(theme::signal_badge_style(theme::SPECTRAL_CYAN)),
+                        text("Creá tu app en Kick")
+                            .font(theme::FONT_UI_SEMIBOLD)
+                            .size(12)
+                            .color(theme::TEXT_PRIMARY),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    text("Tocá 'Create New', poné cualquier nombre (ej. KickLite) y marcá: Read user information + Write to chat feed.")
+                        .size(11)
+                        .color(theme::TEXT_SECONDARY),
+                    button(
+                        text("ABRIR KICK DEVELOPER ->")
+                            .font(theme::FONT_MONO_BOLD)
+                            .size(11)
+                            .width(Length::Fill)
+                            .align_x(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([7, 10])
+                    .style(theme::hud_button)
+                    .on_press(Message::OpenExternalUrl(
+                        "https://kick.com/settings/developer".into(),
+                    )),
+                ]
+                .spacing(7),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(theme::module_card_style);
+
+            let step_2 = container(
+                column![
+                    row![
+                        container(text("PASO 2").font(theme::FONT_MONO_BOLD).size(9))
+                            .padding([2, 6])
+                            .style(theme::signal_badge_style(theme::SPECTRAL_CYAN)),
+                        text("Pegá esto en Redirect URL")
+                            .font(theme::FONT_UI_SEMIBOLD)
+                            .size(12)
+                            .color(theme::TEXT_PRIMARY),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    row![
+                        container(
+                            text(OAUTH_REDIRECT_URI)
+                                .font(theme::FONT_MONO)
+                                .size(10)
+                                .color(theme::SPECTRAL_YELLOW)
+                        )
+                        .padding([6, 8])
+                        .width(Length::Fill)
+                        .style(theme::telemetry_box_style),
+                        button(
+                            text(if self.redirect_copied {
+                                "COPIADO"
+                            } else {
+                                "COPIAR"
+                            })
+                            .font(theme::FONT_MONO_BOLD)
+                            .size(10),
+                        )
+                        .padding([6, 9])
+                        .style(if self.redirect_copied {
+                            theme::active_hud_button
+                        } else {
+                            theme::hud_button
+                        })
+                        .on_press(Message::CopyRedirectUri),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(7),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(theme::module_card_style);
+
+            let can_login = !self.auth_in_progress
+                && !self.config.kick_client_id.trim().is_empty()
+                && !self.config.kick_client_secret.trim().is_empty();
+
+            let mut step_3_col = column![
+                row![
+                    container(text("PASO 3").font(theme::FONT_MONO_BOLD).size(9))
+                        .padding([2, 6])
+                        .style(theme::signal_badge_style(theme::SPECTRAL_CYAN)),
+                    text("Pegá tus claves y conectá")
+                        .font(theme::FONT_UI_SEMIBOLD)
+                        .size(12)
+                        .color(theme::TEXT_PRIMARY),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                text("CLIENT ID")
+                    .font(theme::FONT_MONO)
+                    .size(10)
+                    .color(theme::TEXT_SECONDARY),
+                text_input("Pegá el Client ID de Kick...", &self.config.kick_client_id)
+                    .font(theme::FONT_MONO)
+                    .on_input(Message::ClientIdChanged)
+                    .padding([7, 10])
+                    .size(12)
+                    .style(theme::hud_input),
+                text("CLIENT SECRET")
+                    .font(theme::FONT_MONO)
+                    .size(10)
+                    .color(theme::TEXT_SECONDARY),
+                text_input(
+                    "Pegá el Client Secret de Kick...",
+                    &self.config.kick_client_secret
+                )
                 .font(theme::FONT_MONO)
                 .on_input(Message::ClientSecretChanged)
                 .secure(true)
                 .padding([7, 10])
                 .size(12)
                 .style(theme::hud_input),
-            auth_controls,
-        ]
-        .spacing(10)
-        .padding(iced::Padding::new(6.0).right(10.0));
+            ]
+            .spacing(7);
+
+            if !is_logged_in {
+                step_3_col = step_3_col.push(
+                    button(
+                        text(if self.auth_in_progress {
+                            "ESPERANDO NAVEGADOR..."
+                        } else {
+                            "INICIAR SESIÓN CON KICK"
+                        })
+                        .font(theme::FONT_MONO_BOLD)
+                        .size(12)
+                        .align_x(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([9, 14])
+                    .style(theme::primary_button)
+                    .on_press_maybe(can_login.then_some(Message::StartOAuthLogin)),
+                );
+                if !can_login && !self.auth_in_progress {
+                    step_3_col = step_3_col.push(
+                        text("Completá Client ID y Secret arriba para activar el botón.")
+                            .size(11)
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+            }
+
+            let step_3 = container(step_3_col)
+                .padding(10)
+                .width(Length::Fill)
+                .style(theme::module_card_style);
+
+            content = content.push(step_1).push(step_2).push(step_3);
+        }
 
         if let Some(status) = &self.auth_status {
             content = content.push(
@@ -3299,6 +3464,7 @@ impl KickApp {
             );
         }
 
+        // --- Friendly Favorites / Followed Channels Import ---
         let can_import_token =
             !self.import_in_progress && !self.import_token_input.trim().is_empty();
         let can_import_bulk = !self.import_bulk_input.trim().is_empty();
@@ -3308,54 +3474,19 @@ impl KickApp {
             .push(horizontal_rule(1))
             .push(Space::with_height(4))
             .push(
-                text("IMPORT // CANALES SEGUIDOS")
+                text("FAVS // AGREGAR CANALES")
                     .font(theme::FONT_MONO_BOLD)
                     .size(12)
                     .color(theme::SPECTRAL_CYAN),
             )
             .push(
-                text("Importación única a FAVS (el token NO se guarda en disco):")
+                text("Pegá nombres o links (ej. kick.com/elmiillor), separados por coma, espacio o línea:")
                     .size(12)
                     .color(theme::TEXT_MUTED),
             )
             .push(
-                text("1. Pegá tu cookie 'session_token' de kick.com (F12 → Application → Cookies):")
-                    .size(11)
-                    .color(theme::TEXT_SECONDARY),
-            )
-            .push(
                 row![
-                    text_input("session_token...", &self.import_token_input)
-                        .font(theme::FONT_MONO)
-                        .on_input(Message::ImportTokenChanged)
-                        .secure(true)
-                        .padding([7, 10])
-                        .size(12)
-                        .style(theme::hud_input),
-                    button(
-                        text(if self.import_in_progress {
-                            "..."
-                        } else {
-                            "IMPORTAR"
-                        })
-                        .font(theme::FONT_MONO_BOLD)
-                        .size(11)
-                    )
-                    .padding([7, 10])
-                    .style(theme::primary_button)
-                    .on_press_maybe(can_import_token.then_some(Message::RunImportFollowed)),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .push(
-                text("2. O pegá canales separados por coma/espacio:")
-                    .size(11)
-                    .color(theme::TEXT_SECONDARY),
-            )
-            .push(
-                row![
-                    text_input("canal1, canal2, canal3...", &self.import_bulk_input)
+                    text_input("elmiillor, kick.com/grafo...", &self.import_bulk_input)
                         .font(theme::FONT_MONO)
                         .on_input(Message::ImportBulkChanged)
                         .on_submit(Message::RunImportBulk)
@@ -3364,12 +3495,88 @@ impl KickApp {
                         .style(theme::hud_input),
                     button(text("SUMAR").font(theme::FONT_MONO_BOLD).size(11))
                         .padding([7, 10])
-                        .style(theme::hud_button)
+                        .style(theme::primary_button)
                         .on_press_maybe(can_import_bulk.then_some(Message::RunImportBulk)),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
+            )
+            .push(
+                button(
+                    text("ABRIR MIS SEGUIDOS EN KICK ->")
+                        .font(theme::FONT_MONO_BOLD)
+                        .size(11)
+                        .width(Length::Fill)
+                        .align_x(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([7, 10])
+                .style(theme::hud_button)
+                .on_press(Message::OpenExternalUrl(
+                    "https://kick.com/following".into(),
+                )),
+            )
+            .push(
+                button(
+                    text(if self.advanced_import_open {
+                        "v OCULTAR IMPORTACIÓN AVANZADA (F12)"
+                    } else {
+                        "> IMPORTACIÓN AVANZADA (COOKIE F12)"
+                    })
+                    .font(theme::FONT_MONO)
+                    .size(10)
+                    .color(theme::TEXT_MUTED),
+                )
+                .padding([5, 8])
+                .width(Length::Fill)
+                .style(theme::hud_button)
+                .on_press(Message::ToggleAdvancedImport),
             );
+
+        if self.advanced_import_open {
+            let adv_card = container(
+                column![
+                    text("Importación automática única (el token NO se guarda en disco):")
+                        .size(11)
+                        .color(theme::TEXT_SECONDARY),
+                    text("1. En kick.com logueado, apretá F12 -> Application -> Cookies -> kick.com.")
+                        .size(11)
+                        .color(theme::TEXT_MUTED),
+                    text("2. Copiá el valor de 'session_token' y pegalo acá:")
+                        .size(11)
+                        .color(theme::TEXT_MUTED),
+                    row![
+                        text_input("session_token...", &self.import_token_input)
+                            .font(theme::FONT_MONO)
+                            .on_input(Message::ImportTokenChanged)
+                            .secure(true)
+                            .padding([7, 10])
+                            .size(12)
+                            .style(theme::hud_input),
+                        button(
+                            text(if self.import_in_progress {
+                                "..."
+                            } else {
+                                "IMPORTAR"
+                            })
+                            .font(theme::FONT_MONO_BOLD)
+                            .size(11)
+                        )
+                        .padding([7, 10])
+                        .style(theme::primary_button)
+                        .on_press_maybe(can_import_token.then_some(Message::RunImportFollowed)),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(7),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(theme::module_card_style);
+
+            content = content.push(adv_card);
+        }
 
         if let Some(status) = &self.import_status {
             content = content.push(
@@ -3388,6 +3595,25 @@ impl KickApp {
             .height(Length::Fill)
             .width(Length::Fill)
             .into()
+    }
+}
+
+fn open_external_url(url: &str) {
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("rundll32");
+        cmd.args(["url.dll,FileProtocolHandler", url]);
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+        let _ = cmd.spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
 }
 
