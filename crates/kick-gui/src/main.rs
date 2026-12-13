@@ -2112,8 +2112,7 @@ impl KickApp {
 
         ui.add_space(6.0);
 
-        // Reserve bottom space for controls + emote picker + composer
-        let picker_h = if self.emote_picker_open { 205.0 } else { 0.0 };
+        // Pre-parse live emote preview segments while typing (without shifting any widget IDs)
         let preview_segs = if !self.chat_input.is_empty() {
             let segs = parse_message_segments(&self.chat_input, &self.emote_set);
             let has_em = segs
@@ -2128,230 +2127,245 @@ impl KickApp {
         } else {
             None
         };
-        let preview_h = if preview_segs.is_some() { 34.0 } else { 0.0 };
-        let error_h = if self.chat_send_error.is_some() {
-            22.0
-        } else {
-            0.0
-        };
-        let footer_h = 74.0 + picker_h + preview_h + error_h;
-        let feed_h = (ui.available_height() - footer_h).max(80.0);
 
-        // Chat Message Feed (always occupies exact `feed_h` so the footer stays pinned to the bottom!)
-        let feed_w = ui.available_width();
-        let (feed_rect, _) = ui.allocate_exact_size(Vec2::new(feed_w, feed_h), Sense::hover());
-        let mut feed_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(feed_rect)
-                .layout(Layout::top_down(Align::LEFT)),
-        );
-        if self.chat_messages.is_empty() {
-            let painter = feed_ui.painter_at(feed_rect);
-            painter.text(
-                egui::pos2(feed_rect.center().x, feed_rect.center().y - 12.0),
-                egui::Align2::CENTER_CENTER,
-                "NO SIGNAL // CHAT",
-                egui::FontId::monospace(12.0),
-                theme::TEXT_SECONDARY,
-            );
-            painter.text(
-                egui::pos2(feed_rect.center().x, feed_rect.center().y + 10.0),
-                egui::Align2::CENTER_CENTER,
-                "Abrí un canal en vivo para recibir mensajes y emotes 7TV.",
-                egui::FontId::proportional(11.0),
-                theme::TEXT_MUTED,
-            );
-        } else {
-            let msg_w = (feed_w - 12.0).max(160.0);
-            ScrollArea::vertical()
-                .id_salt("chat_feed_scroll")
-                .hscroll(false)
-                .max_height(feed_h)
-                .auto_shrink([false, false])
-                .stick_to_bottom(self.chat_autoscroll)
-                .show(&mut feed_ui, |ui| {
-                    ui.set_width(msg_w);
-                    ui.set_max_width(msg_w);
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    for (idx, msg) in self.chat_messages.iter().enumerate() {
-                        let row_bg = if idx % 2 == 0 {
-                            theme::BG_PANEL
-                        } else {
-                            theme::BG_CARD
-                        };
-                        Frame::new()
-                            .fill(row_bg)
-                            .inner_margin(Margin::symmetric(6, 4))
-                            .show(ui, |ui| {
-                                ui.set_min_width((msg_w - 12.0).max(120.0));
-                                ui.set_max_width((msg_w - 12.0).max(120.0));
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
-                                    ui.label(
-                                        RichText::new(format!("{}:", msg.sender))
-                                            .strong()
-                                            .size(13.0)
-                                            .color(msg.color),
-                                    );
-                                    for seg in &msg.segments {
-                                        match seg {
-                                            ChatSegment::Text(t) => {
-                                                for word in t.split_whitespace() {
-                                                    ui.label(
-                                                        RichText::new(word)
-                                                            .size(13.0)
-                                                            .color(theme::TEXT_PRIMARY),
-                                                    );
-                                                }
-                                            }
-                                            ChatSegment::Emote { key, name, .. } => {
-                                                if let Some(uploaded) = self.emote_cache.get(key) {
-                                                    let tex = uploaded.texture_at(elapsed_ms);
-                                                    let mut size = uploaded.size_for_height(22.0);
-                                                    if size.x > 54.0 {
-                                                        let s = 54.0 / size.x;
-                                                        size *= s;
-                                                    }
-                                                    ui.add(Image::from_texture((tex.id(), size)))
-                                                        .on_hover_text(name);
-                                                } else {
-                                                    ui.label(theme::mono(
-                                                        format!(":{name}:"),
-                                                        11.0,
-                                                        theme::SPECTRAL_CYAN,
-                                                    ));
-                                                }
-                                            }
-                                        }
-                                    }
-                                });
-                            });
-                    }
-                });
-        }
+        // 1. PINNED BOTTOM FOOTER (exact auto-measured height — NEVER clips at bottom!)
+        egui::TopBottomPanel::bottom("chat_footer_panel")
+            .frame(Frame::NONE.inner_margin(Margin {
+                left: 0,
+                right: 0,
+                top: 4,
+                bottom: 2,
+            }))
+            .show_separator_line(true)
+            .show_inside(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
 
-        ui.add_space(4.0);
-        ui.separator();
-        ui.add_space(4.0);
-
-        // Chat Footer Controls: AUTO-SCROLL + count/150 + CLR
-        ui.horizontal(|ui| {
-            ui.checkbox(
-                &mut self.chat_autoscroll,
-                theme::mono("AUTO-SCROLL", 10.0, theme::TEXT_SECONDARY),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::hud_button(ui, "CLR", false).clicked() {
-                    self.chat_messages.clear();
-                }
-                ui.label(theme::mono(
-                    format!("{:03}/{MAX_CHAT_MESSAGES}", self.chat_messages.len()),
-                    10.0,
-                    theme::TEXT_MUTED,
-                ));
-            });
-        });
-
-        // Collapsible Emote Picker
-        if self.emote_picker_open {
-            ui.add_space(4.0);
-            self.ui_emote_picker(ui, ctx, elapsed_ms);
-        }
-
-        // Live emote preview strip when typing
-        if let Some(segs) = preview_segs {
-            ui.add_space(4.0);
-            Frame::new()
-                .fill(theme::BG_VOID)
-                .stroke(Stroke::new(1.0_f32, theme::BORDER_HAIRLINE))
-                .inner_margin(Margin::symmetric(6, 4))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(theme::mono("TX:", 10.0, theme::TEXT_MUTED));
-                        for seg in &segs {
-                            if let ChatSegment::Emote { key, name, .. } = seg {
-                                if let Some(uploaded) = self.emote_cache.get(key) {
-                                    let tex = uploaded.texture_at(elapsed_ms);
-                                    let size = uploaded.size_for_height(20.0);
-                                    ui.add(Image::from_texture((tex.id(), size)))
-                                        .on_hover_text(name);
-                                } else {
-                                    ui.label(theme::mono(name, 10.0, theme::SPECTRAL_CYAN));
-                                }
-                            }
+                // Controls row: AUTO-SCROLL + count/150 + CLR
+                ui.horizontal(|ui| {
+                    ui.checkbox(
+                        &mut self.chat_autoscroll,
+                        theme::mono("AUTO-SCROLL", 10.0, theme::TEXT_SECONDARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::hud_button(ui, "CLR", false).clicked() {
+                            self.chat_messages.clear();
                         }
+                        ui.label(theme::mono(
+                            format!("{:03}/{MAX_CHAT_MESSAGES}", self.chat_messages.len()),
+                            10.0,
+                            theme::TEXT_MUTED,
+                        ));
                     });
                 });
-        }
 
-        if let Some(err) = &self.chat_send_error {
-            ui.label(theme::mono(err, 10.0, theme::SPECTRAL_RED));
-        }
-
-        ui.add_space(4.0);
-
-        // Chat Composer (OAuth)
-        let is_logged_in = self.config.oauth_tokens.is_some();
-        if !is_logged_in {
-            if theme::hud_button_sized(
-                ui,
-                [ui.available_width(), 28.0],
-                "LOGIN OAUTH EN [SYS] PARA CHATEAR",
-                10.0,
-                false,
-            )
-            .clicked()
-            {
-                self.sidebar_tab = SidebarTab::Settings;
-                self.oauth_setup_open = true;
-            }
-        } else {
-            let can_chat = self.active.is_some() && !self.chat_sending;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if theme::hud_button(ui, "EMOTES", self.emote_picker_open).clicked() {
-                    self.emote_picker_open = !self.emote_picker_open;
-                    self.emote_picker_page = 0;
-                    self.refresh_picker_emote_thumbs(ctx);
+                // Collapsible Emote Picker
+                if self.emote_picker_open {
+                    self.ui_emote_picker(ui, ctx, elapsed_ms);
                 }
 
-                let tx_w = 38.0;
-                let input_w = (ui.available_width() - tx_w - 6.0).max(80.0);
-                let resp = ui.add_enabled(
-                    can_chat,
-                    TextEdit::singleline(&mut self.chat_input)
-                        .desired_width(input_w)
-                        .vertical_align(Align::Center)
-                        .margin(Margin::symmetric(8, 5))
-                        .hint_text("TX // MENSAJE AL CHAT...")
-                        .font(egui::FontId::monospace(11.0)),
-                );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && can_chat {
-                    self.send_chat_message(ctx);
+                // Compact live emote preview strip when typing
+                if let Some(segs) = &preview_segs {
+                    Frame::new()
+                        .fill(theme::BG_VOID)
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER_HAIRLINE))
+                        .inner_margin(Margin::symmetric(6, 3))
+                        .show(ui, |ui| {
+                            ui.set_min_width((ui.available_width() - 14.0).max(80.0));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(5.0, 2.0);
+                                ui.label(theme::mono("PREVIEW:", 9.0, theme::TEXT_MUTED));
+                                for seg in segs {
+                                    if let ChatSegment::Emote { key, name, .. } = seg {
+                                        if let Some(uploaded) = self.emote_cache.get(key) {
+                                            let tex = uploaded.texture_at(elapsed_ms);
+                                            let mut size = uploaded.size_for_height(20.0);
+                                            if size.x > 48.0 {
+                                                size *= 48.0 / size.x;
+                                            }
+                                            ui.add(Image::from_texture((tex.id(), size)))
+                                                .on_hover_text(name);
+                                        } else {
+                                            ui.label(theme::mono(
+                                                name,
+                                                10.0,
+                                                theme::SPECTRAL_CYAN,
+                                            ));
+                                        }
+                                    }
+                                }
+                            });
+                        });
                 }
 
-                let can_send = can_chat && !self.chat_input.trim().is_empty();
-                if theme::primary_button(ui, "TX", can_send).clicked() {
-                    self.send_chat_message(ctx);
+                if let Some(err) = &self.chat_send_error {
+                    ui.label(theme::mono(err, 10.0, theme::SPECTRAL_RED));
+                }
+
+                // Chat Composer (OAuth) with permanent stable ID so focus NEVER drops when preview/picker toggles!
+                let is_logged_in = self.config.oauth_tokens.is_some();
+                if !is_logged_in {
+                    if theme::hud_button_sized(
+                        ui,
+                        [ui.available_width(), 28.0],
+                        "LOGIN OAUTH EN [SYS] PARA CHATEAR",
+                        10.0,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        self.sidebar_tab = SidebarTab::Settings;
+                        self.oauth_setup_open = true;
+                    }
+                } else {
+                    let can_chat = self.active.is_some() && !self.chat_sending;
+                    let composer_id = egui::Id::new("chat_composer_input");
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if theme::hud_button(ui, "EMOTES", self.emote_picker_open).clicked() {
+                            self.emote_picker_open = !self.emote_picker_open;
+                            self.emote_picker_page = 0;
+                            self.refresh_picker_emote_thumbs(ctx);
+                        }
+
+                        let tx_w = 40.0;
+                        let input_w = (ui.available_width() - tx_w - 6.0).max(80.0);
+                        let resp = ui.add_enabled(
+                            can_chat,
+                            TextEdit::singleline(&mut self.chat_input)
+                                .id(composer_id)
+                                .desired_width(input_w)
+                                .vertical_align(Align::Center)
+                                .margin(Margin::symmetric(8, 5))
+                                .hint_text("TX // MENSAJE AL CHAT...")
+                                .font(egui::FontId::monospace(11.0)),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && can_chat
+                        {
+                            self.send_chat_message(ctx);
+                            ctx.memory_mut(|m| m.request_focus(composer_id));
+                        }
+
+                        let can_send = can_chat && !self.chat_input.trim().is_empty();
+                        if theme::primary_button(ui, "TX", can_send).clicked() {
+                            self.send_chat_message(ctx);
+                            ctx.memory_mut(|m| m.request_focus(composer_id));
+                        }
+                    });
                 }
             });
-        }
+
+        // 2. CENTRAL CHAT MESSAGE FEED (fills 100% of remaining space above the pinned footer)
+        egui::CentralPanel::default()
+            .frame(Frame::NONE)
+            .show_inside(ui, |ui| {
+                let feed_rect = ui.available_rect_before_wrap();
+                if self.chat_messages.is_empty() {
+                    let painter = ui.painter_at(feed_rect);
+                    painter.text(
+                        egui::pos2(feed_rect.center().x, feed_rect.center().y - 12.0),
+                        egui::Align2::CENTER_CENTER,
+                        "NO SIGNAL // CHAT",
+                        egui::FontId::monospace(12.0),
+                        theme::TEXT_SECONDARY,
+                    );
+                    painter.text(
+                        egui::pos2(feed_rect.center().x, feed_rect.center().y + 10.0),
+                        egui::Align2::CENTER_CENTER,
+                        "Abrí un canal en vivo para ver el chat.",
+                        egui::FontId::proportional(11.0),
+                        theme::TEXT_MUTED,
+                    );
+                } else {
+                    let msg_w = (feed_rect.width() - 12.0).max(160.0);
+                    ScrollArea::vertical()
+                        .id_salt("chat_feed_scroll")
+                        .hscroll(false)
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(self.chat_autoscroll)
+                        .show(ui, |ui| {
+                            ui.set_width(msg_w);
+                            ui.set_max_width(msg_w);
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            for (idx, msg) in self.chat_messages.iter().enumerate() {
+                                let row_bg = if idx % 2 == 0 {
+                                    theme::BG_PANEL
+                                } else {
+                                    theme::BG_CARD
+                                };
+                                Frame::new()
+                                    .fill(row_bg)
+                                    .inner_margin(Margin::symmetric(6, 4))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width((msg_w - 12.0).max(120.0));
+                                        ui.set_max_width((msg_w - 12.0).max(120.0));
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+                                            ui.label(
+                                                RichText::new(format!("{}:", msg.sender))
+                                                    .strong()
+                                                    .size(13.0)
+                                                    .color(msg.color),
+                                            );
+                                            for seg in &msg.segments {
+                                                match seg {
+                                                    ChatSegment::Text(t) => {
+                                                        for word in t.split_whitespace() {
+                                                            ui.label(
+                                                                RichText::new(word)
+                                                                    .size(13.0)
+                                                                    .color(theme::TEXT_PRIMARY),
+                                                            );
+                                                        }
+                                                    }
+                                                    ChatSegment::Emote { key, name, .. } => {
+                                                        if let Some(uploaded) =
+                                                            self.emote_cache.get(key)
+                                                        {
+                                                            let tex =
+                                                                uploaded.texture_at(elapsed_ms);
+                                                            let mut size =
+                                                                uploaded.size_for_height(22.0);
+                                                            if size.x > 54.0 {
+                                                                let s = 54.0 / size.x;
+                                                                size *= s;
+                                                            }
+                                                            ui.add(Image::from_texture((
+                                                                tex.id(),
+                                                                size,
+                                                            )))
+                                                            .on_hover_text(name);
+                                                        } else {
+                                                            ui.label(theme::mono(
+                                                                format!(":{name}:"),
+                                                                11.0,
+                                                                theme::SPECTRAL_CYAN,
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    });
+                            }
+                        });
+                }
+            });
     }
 
     fn ui_emote_picker(&mut self, ui: &mut Ui, ctx: &egui::Context, elapsed_ms: u64) {
         let mut insert_text: Option<String> = None;
         let mut need_refresh = false;
+        let picker_inner_w = (ui.available_width() - 14.0).max(140.0);
 
         Frame::new()
             .fill(theme::BG_VOID)
             .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
             .inner_margin(Margin::same(6))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                ui.set_min_width(picker_inner_w);
+                ui.set_max_width(picker_inner_w);
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.spacing_mut().item_spacing.y = 5.0;
 
                     // Picker tabs + Search
                     ui.horizontal(|ui| {
@@ -2380,7 +2394,10 @@ impl KickApp {
                         }
                         let resp = ui.add(
                             TextEdit::singleline(&mut self.emote_picker_query)
+                                .id(egui::Id::new("emote_picker_search"))
                                 .desired_width(ui.available_width())
+                                .vertical_align(Align::Center)
+                                .margin(Margin::symmetric(6, 4))
                                 .hint_text("Filtrar...")
                                 .font(egui::FontId::monospace(11.0)),
                         );
@@ -2395,11 +2412,15 @@ impl KickApp {
                         self.emote_picker_page = total_pages.saturating_sub(1);
                     }
 
-                    // Emote Grid
+                    // Emote Grid (clamped width so scrollbar never clips)
+                    let grid_w = (picker_inner_w - 10.0).max(120.0);
                     ScrollArea::vertical()
                         .id_salt("emote_picker_grid")
-                        .max_height(126.0)
+                        .hscroll(false)
+                        .max_height(132.0)
                         .show(ui, |ui| {
+                            ui.set_width(grid_w);
+                            ui.set_max_width(grid_w);
                             if items.is_empty() {
                                 ui.label(theme::mono(
                                     "Sin emotes para mostrar.",
@@ -2414,7 +2435,10 @@ impl KickApp {
                                             self.emote_cache.get(&item.key)
                                         {
                                             let tex = uploaded.texture_at(elapsed_ms);
-                                            let size = uploaded.size_for_height(26.0);
+                                            let mut size = uploaded.size_for_height(24.0);
+                                            if size.x > 44.0 {
+                                                size *= 44.0 / size.x;
+                                            }
                                             ui.add(
                                                 Button::image(Image::from_texture((
                                                     tex.id(),
@@ -2480,6 +2504,8 @@ impl KickApp {
             }
             self.chat_input.push_str(&txt);
             self.chat_input.push(' ');
+            // Return focus to chat composer so user can keep typing immediately
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("chat_composer_input")));
         }
         if need_refresh {
             self.refresh_picker_emote_thumbs(ctx);
