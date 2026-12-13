@@ -202,7 +202,6 @@ impl EmoteSet {
             };
 
             let key = format!("7tv:{}", emote.id);
-            let is_gif = file_name.ends_with(".gif");
             self.by_name.insert(
                 emote.name.clone(),
                 EmoteInfo {
@@ -210,7 +209,7 @@ impl EmoteSet {
                     insert_text: emote.name.clone(),
                     name: emote.name,
                     url: full_url,
-                    animated: animated && is_gif,
+                    animated,
                     is_kick_native: false,
                 },
             );
@@ -218,12 +217,13 @@ impl EmoteSet {
     }
 }
 
-/// Picks a lightweight raster file (1x.gif for animated emotes, 1x.png/1x.webp for static).
+/// Picks a lightweight raster file — prefers `1x.webp` (cached on 7TV CDN edge, ~2.6x smaller
+/// than GIF, full 32-bit alpha & animated WebP support), with `.gif` / `.png` fallbacks.
 fn pick_best_file(files: &[SevenTvFile], animated: bool) -> Option<&str> {
     let preferred: &[&str] = if animated {
-        &["1x.gif", "2x.gif", "1x.webp", "1x.png"]
+        &["1x.webp", "1x.gif", "2x.webp", "2x.gif", "1x.png"]
     } else {
-        &["1x.png", "2x.png", "1x.webp", "2x.webp"]
+        &["1x.webp", "1x.png", "2x.webp", "2x.png"]
     };
     for target in preferred {
         if let Some(f) = files.iter().find(|f| f.name == *target) {

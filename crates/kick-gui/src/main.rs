@@ -36,7 +36,7 @@ use crate::emotes::{DecodedEmote, UploadedEmote, decode_emote};
 const QUALITY_PRESETS: &[&str] = &["best", "1080p", "720p", "480p", "360p", "worst"];
 const CACHE_PRESETS: &[u32] = &[4, 8, 12, 20];
 const MAX_CHAT_MESSAGES: usize = 150;
-const MAX_CACHED_EMOTES: usize = 120;
+const MAX_CACHED_EMOTES: usize = 220;
 
 const TOP_BAR_HEIGHT: f32 = 48.0;
 const BOTTOM_BAR_HEIGHT: f32 = 76.0;
@@ -238,8 +238,8 @@ impl KickApp {
         let config = AppConfig::load();
         let client = KickClient::new().expect("failed to initialize HTTP client");
         let http_emotes = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .pool_max_idle_per_host(2)
+            .timeout(Duration::from_secs(15))
+            .pool_max_idle_per_host(6)
             .build()
             .expect("failed to initialize emote HTTP client");
 
@@ -396,19 +396,33 @@ impl KickApp {
         let ctx_clone = ctx.clone();
 
         self.rt.spawn(async move {
-            let bytes = match http.get(&url_owned).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    resp.bytes().await.ok().map(|b| b.to_vec())
+            let mut candidates = vec![url_owned.clone()];
+            if let Some(stem) = url_owned.strip_suffix(".webp") {
+                candidates.push(format!("{stem}.gif"));
+            } else if let Some(stem) = url_owned.strip_suffix(".gif") {
+                candidates.push(format!("{stem}.webp"));
+            }
+
+            let mut decoded = None;
+            for cand in candidates {
+                let bytes = match http.get(&cand).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        resp.bytes().await.ok().map(|b| b.to_vec())
+                    }
+                    _ => None,
+                };
+                if let Some(raw) = bytes {
+                    if let Some(em) =
+                        tokio::task::spawn_blocking(move || decode_emote(raw, animated))
+                            .await
+                            .ok()
+                            .flatten()
+                    {
+                        decoded = Some(em);
+                        break;
+                    }
                 }
-                _ => None,
-            };
-            let decoded = match bytes {
-                Some(raw) => tokio::task::spawn_blocking(move || decode_emote(raw, animated))
-                    .await
-                    .ok()
-                    .flatten(),
-                None => None,
-            };
+            }
             let _ = tx.send(AppEvent::EmoteFetched(key_owned, decoded));
             ctx_clone.request_repaint();
         });
