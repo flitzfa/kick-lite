@@ -2298,8 +2298,9 @@ impl KickApp {
                         self.emote_ac_last_token.clear();
                     }
 
-                    // Consume Tab / ArrowUp / ArrowDown / Enter / Escape BEFORE TextEdit sees them
-                    if composer_focused {
+                    // Consume Tab / ArrowUp / ArrowDown / Enter / Escape BEFORE TextEdit sees them.
+                    // Note: `lock_focus(true)` on TextEdit keeps focus on Tab & Arrows!
+                    if composer_focused || self.emote_ac_open {
                         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab)) {
                             if self.emote_ac_open && !ac_suggestions.is_empty() {
                                 let chosen = ac_suggestions[self.emote_ac_idx].clone();
@@ -2314,6 +2315,7 @@ impl KickApp {
                                     self.emote_ac_idx = 0;
                                     self.queue_emote_info_downloads(ctx, &matches);
                                     ac_suggestions = matches;
+                                    ctx.memory_mut(|m| m.request_focus(composer_id));
                                 }
                             }
                         }
@@ -2324,6 +2326,7 @@ impl KickApp {
                             }) {
                                 self.emote_ac_idx =
                                     (self.emote_ac_idx + 1) % ac_suggestions.len();
+                                ctx.memory_mut(|m| m.request_focus(composer_id));
                             }
                             if ctx.input_mut(|i| {
                                 i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)
@@ -2333,6 +2336,7 @@ impl KickApp {
                                 } else {
                                     self.emote_ac_idx - 1
                                 };
+                                ctx.memory_mut(|m| m.request_focus(composer_id));
                             }
                             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
                                 let chosen = ac_suggestions[self.emote_ac_idx].clone();
@@ -2344,6 +2348,7 @@ impl KickApp {
                             }) {
                                 self.emote_ac_open = false;
                                 ac_suggestions.clear();
+                                ctx.memory_mut(|m| m.request_focus(composer_id));
                             }
                         }
                     }
@@ -2477,6 +2482,7 @@ impl KickApp {
                             can_chat,
                             TextEdit::singleline(&mut self.chat_input)
                                 .id(composer_id)
+                                .lock_focus(true)
                                 .desired_width(input_w)
                                 .vertical_align(Align::Center)
                                 .margin(Margin::symmetric(8, 5))
