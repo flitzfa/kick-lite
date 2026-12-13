@@ -15,8 +15,8 @@ bundled-mpv = ["player/bundled-mpv"]
 kick-api = { path = "../kick-api" }
 kick-chat = { path = "../kick-chat" }
 player = { path = "../player" }
-iced = { version = "0.13", default-features = false, features = ["tiny-skia", "tokio", "image", "canvas"] }
-image = { version = "0.24", default-features = false, features = ["gif", "png", "webp"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+image = { version = "0.24", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 image-webp = "0.2"
 raw-window-handle = "0.6"
 reqwest.workspace = true
