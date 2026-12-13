@@ -151,6 +151,8 @@ struct KickApp {
     last_video_visible: bool,
 
     fullscreen: bool,
+    last_video_press: Option<Instant>,
+    last_fs_toggle: Option<Instant>,
     sidebar_open: bool,
     sidebar_tab: SidebarTab,
 
@@ -262,6 +264,8 @@ impl KickApp {
             last_video_bounds: None,
             last_video_visible: false,
             fullscreen: false,
+            last_video_press: None,
+            last_fs_toggle: None,
             sidebar_open: true,
             sidebar_tab: match std::env::var("KICK_LITE_START_TAB").ok().as_deref() {
                 Some("sys") => SidebarTab::Settings,
@@ -696,7 +700,42 @@ impl KickApp {
             return;
         }
         self.fullscreen = !self.fullscreen;
+        self.last_fs_toggle = Some(Instant::now());
+        self.last_video_press = None;
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+    }
+
+    /// Reliable double-click detection over the video viewport (handles Win32 `--wid` child HWND
+    /// clicks even with slight mouse movement or 250ms idle repaint intervals).
+    fn handle_video_double_click(
+        &mut self,
+        ctx: &egui::Context,
+        video_rect: egui::Rect,
+        resp: &egui::Response,
+    ) {
+        let now = Instant::now();
+        if self
+            .last_fs_toggle
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(300))
+        {
+            return;
+        }
+
+        let pointer_in_video = ctx
+            .input(|i| i.pointer.interact_pos())
+            .is_some_and(|p| video_rect.contains(p));
+        let primary_pressed = pointer_in_video && ctx.input(|i| i.pointer.primary_pressed());
+
+        let manual_dbl = primary_pressed
+            && self
+                .last_video_press
+                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(480));
+
+        if resp.double_clicked() || manual_dbl {
+            self.toggle_fullscreen(ctx);
+        } else if primary_pressed {
+            self.last_video_press = Some(now);
+        }
     }
 
     fn trigger_refresh_previews(&mut self, ctx: &egui::Context) {
@@ -1393,9 +1432,7 @@ impl KickApp {
                 self.set_video_visible(false);
                 let resp = ui.allocate_rect(video_rect, Sense::click());
                 telemetry::draw_scope(ui, video_rect, elapsed_s, !self.paused);
-                if resp.double_clicked() {
-                    self.toggle_fullscreen(ctx);
-                }
+                self.handle_video_double_click(ctx, video_rect, &resp);
                 // Center Audio-Only overlay card
                 let card_w = 340.0_f32.min(video_rect.width() - 32.0);
                 let card_rect = egui::Rect::from_center_size(
@@ -1429,16 +1466,13 @@ impl KickApp {
                 let resp = ui.allocate_rect(video_rect, Sense::click());
                 ui.painter().rect_filled(video_rect, 0.0, theme::BG_VOID);
                 self.sync_video_rect(ctx, video_rect);
+                self.handle_video_double_click(ctx, video_rect, &resp);
 
-                if resp.double_clicked() {
-                    self.toggle_fullscreen(ctx);
-                }
-
-                // Mouse wheel over video: volume or Ctrl+zoom
+                // Mouse wheel over video: volume (±5% per discrete notch) or Ctrl+zoom
                 if resp.hovered() || self.fullscreen {
                     let (scroll_y, ctrl) =
-                        ctx.input(|i| (i.smooth_scroll_delta.y, i.modifiers.ctrl));
-                    if scroll_y.abs() > 1.0 {
+                        ctx.input(|i| (i.raw_scroll_delta.y, i.modifiers.ctrl));
+                    if scroll_y.abs() > 0.1 {
                         let dir = if scroll_y > 0.0 { 1.0 } else { -1.0 };
                         if ctrl {
                             self.set_video_zoom(self.video_zoom + dir * 0.1);
@@ -2045,16 +2079,27 @@ impl KickApp {
                 } else {
                     theme::TEXT_MUTED
                 };
-                let resp = ui.add(
-                    Button::new(theme::mono_bold(
-                        format!("• {}", self.chat_status.to_uppercase()),
-                        10.0,
-                        status_col,
-                    ))
-                    .fill(theme::BG_VOID)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_HAIRLINE))
-                    .corner_radius(CornerRadius::ZERO),
-                );
+                let resp = ui
+                    .scope(|ui| {
+                        let w = &mut ui.visuals_mut().widgets;
+                        w.inactive.weak_bg_fill = theme::BG_VOID;
+                        w.inactive.bg_fill = theme::BG_VOID;
+                        w.inactive.bg_stroke = Stroke::new(1.0_f32, theme::BORDER_HAIRLINE);
+                        w.hovered.weak_bg_fill = theme::BG_CONTROL_HOVER;
+                        w.hovered.bg_fill = theme::BG_CONTROL_HOVER;
+                        w.hovered.bg_stroke = Stroke::new(1.0_f32, status_col);
+                        w.hovered.expansion = 0.0;
+                        ui.add(
+                            Button::new(theme::mono_bold(
+                                format!("• {}", self.chat_status.to_uppercase()),
+                                10.0,
+                                status_col,
+                            ))
+                            .corner_radius(CornerRadius::ZERO),
+                        )
+                    })
+                    .inner
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
                 if resp.on_hover_text("Click para reconectar chat").clicked()
                     && let Some(stream) = &self.active
                     && let Some(chatroom_id) = stream.info.chatroom_id
@@ -2250,19 +2295,14 @@ impl KickApp {
         // Chat Composer (OAuth)
         let is_logged_in = self.config.oauth_tokens.is_some();
         if !is_logged_in {
-            if ui
-                .add_sized(
-                    [ui.available_width(), 28.0],
-                    Button::new(theme::mono_bold(
-                        "LOGIN OAUTH EN [SYS] PARA CHATEAR",
-                        10.0,
-                        theme::SPECTRAL_CYAN,
-                    ))
-                    .fill(theme::BG_VOID)
-                    .stroke(Stroke::new(1.0_f32, theme::SPECTRAL_CYAN))
-                    .corner_radius(CornerRadius::ZERO),
-                )
-                .clicked()
+            if theme::hud_button_sized(
+                ui,
+                [ui.available_width(), 28.0],
+                "LOGIN OAUTH EN [SYS] PARA CHATEAR",
+                10.0,
+                false,
+            )
+            .clicked()
             {
                 self.sidebar_tab = SidebarTab::Settings;
                 self.oauth_setup_open = true;
@@ -2380,10 +2420,9 @@ impl KickApp {
                                                     tex.id(),
                                                     size,
                                                 )))
-                                                .fill(theme::BG_CARD)
-                                                .stroke(Stroke::new(1.0_f32, theme::BORDER_HAIRLINE))
                                                 .corner_radius(CornerRadius::ZERO),
                                             )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .on_hover_text(&item.name)
                                             .clicked()
                                         } else {
@@ -2393,9 +2432,9 @@ impl KickApp {
                                                     9.0,
                                                     theme::TEXT_MUTED,
                                                 ))
-                                                .fill(theme::BG_CARD)
                                                 .corner_radius(CornerRadius::ZERO),
                                             )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .on_hover_text(&item.name)
                                             .clicked()
                                         };
@@ -2599,15 +2638,12 @@ impl KickApp {
                                 launch_slug = Some(slug.clone());
                             }
 
-                            if ui
-                                .add_sized(
-                                    [x_btn_w, frame_resp.rect.height().max(26.0)],
-                                    Button::new(theme::mono_bold("X", 11.0, theme::SPECTRAL_RED))
-                                        .fill(theme::BG_VOID)
-                                        .stroke(Stroke::new(1.0_f32, theme::SPECTRAL_RED))
-                                        .corner_radius(CornerRadius::ZERO),
-                                )
-                                .clicked()
+                            if theme::danger_button_sized(
+                                ui,
+                                [x_btn_w, frame_resp.rect.height().max(26.0)],
+                                "X",
+                            )
+                            .clicked()
                             {
                                 remove_slug = Some(slug);
                             }
@@ -2642,35 +2678,19 @@ impl KickApp {
                             } else {
                                 (list_w - x_btn_w - 6.0).max(100.0)
                             };
-                            if ui
-                                .add_sized(
-                                    [btn_w, 26.0],
-                                    Button::new(theme::mono(
-                                        slug.to_uppercase(),
-                                        11.0,
-                                        theme::TEXT_SECONDARY,
-                                    ))
-                                    .fill(theme::BG_CARD)
-                                    .stroke(Stroke::new(1.0_f32, theme::BORDER_HAIRLINE))
-                                    .corner_radius(CornerRadius::ZERO),
-                                )
-                                .clicked()
+                            if theme::hud_button_sized(
+                                ui,
+                                [btn_w, 26.0],
+                                &slug.to_uppercase(),
+                                11.0,
+                                true,
+                            )
+                            .clicked()
                             {
                                 launch_slug = Some(slug.clone());
                             }
                             if !already_fav
-                                && ui
-                                    .add_sized(
-                                        [x_btn_w, 26.0],
-                                        Button::new(theme::mono_bold(
-                                            "+",
-                                            11.0,
-                                            theme::TEXT_PRIMARY,
-                                        ))
-                                        .fill(theme::BG_CONTROL)
-                                        .stroke(Stroke::new(1.0_f32, theme::BORDER_HAIRLINE))
-                                        .corner_radius(CornerRadius::ZERO),
-                                    )
+                                && theme::hud_button_sized(ui, [x_btn_w, 26.0], "+", 11.0, false)
                                     .clicked()
                             {
                                 add_fav_slug = Some(slug);
@@ -2832,15 +2852,14 @@ impl KickApp {
                     } else {
                         "> EDITAR CREDENCIALES"
                     };
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 26.0],
-                            Button::new(theme::mono(toggle_lbl, 10.0, theme::TEXT_SECONDARY))
-                                .fill(theme::BG_CONTROL)
-                                .stroke(Stroke::new(1.0_f32, theme::BORDER_HAIRLINE))
-                                .corner_radius(CornerRadius::ZERO),
-                        )
-                        .clicked()
+                    if theme::hud_button_sized(
+                        ui,
+                        [ui.available_width(), 26.0],
+                        toggle_lbl,
+                        10.0,
+                        true,
+                    )
+                    .clicked()
                     {
                         self.oauth_setup_open = !self.oauth_setup_open;
                     }
@@ -2875,19 +2894,14 @@ impl KickApp {
                                 10.0,
                                 theme::TEXT_MUTED,
                             ));
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), 26.0],
-                                    Button::new(theme::mono_bold(
-                                        "ABRIR KICK DEVELOPER ->",
-                                        10.0,
-                                        theme::TEXT_PRIMARY,
-                                    ))
-                                    .fill(theme::BG_CONTROL)
-                                    .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
-                                    .corner_radius(CornerRadius::ZERO),
-                                )
-                                .clicked()
+                            if theme::hud_button_sized(
+                                ui,
+                                [ui.available_width(), 26.0],
+                                "ABRIR KICK DEVELOPER ->",
+                                10.0,
+                                false,
+                            )
+                            .clicked()
                             {
                                 open_external_url("https://kick.com/settings/developer");
                             }
@@ -2975,29 +2989,13 @@ impl KickApp {
                                 } else {
                                     "INICIAR SESIÓN CON KICK"
                                 };
-                                if ui
-                                    .add_enabled_ui(can_login, |ui| {
-                                        ui.add_sized(
-                                            [ui.available_width(), 30.0],
-                                            Button::new(theme::mono_bold(
-                                                lbl,
-                                                11.0,
-                                                if can_login {
-                                                    theme::BG_VOID
-                                                } else {
-                                                    theme::TEXT_DISABLED
-                                                },
-                                            ))
-                                            .fill(if can_login {
-                                                theme::TEXT_PRIMARY
-                                            } else {
-                                                theme::BG_CONTROL
-                                            })
-                                            .corner_radius(CornerRadius::ZERO),
-                                        )
-                                    })
-                                    .inner
-                                    .clicked()
+                                if theme::primary_button_sized(
+                                    ui,
+                                    [ui.available_width(), 30.0],
+                                    lbl,
+                                    can_login,
+                                )
+                                .clicked()
                                 {
                                     self.start_oauth_login(ctx);
                                 }
@@ -3052,19 +3050,14 @@ impl KickApp {
                     }
                 });
 
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 26.0],
-                        Button::new(theme::mono_bold(
-                            "ABRIR MIS SEGUIDOS EN KICK ->",
-                            10.0,
-                            theme::TEXT_PRIMARY,
-                        ))
-                        .fill(theme::BG_CONTROL)
-                        .stroke(Stroke::new(1.0_f32, theme::BORDER_HAIRLINE))
-                        .corner_radius(CornerRadius::ZERO),
-                    )
-                    .clicked()
+                if theme::hud_button_sized(
+                    ui,
+                    [ui.available_width(), 26.0],
+                    "ABRIR MIS SEGUIDOS EN KICK ->",
+                    10.0,
+                    false,
+                )
+                .clicked()
                 {
                     open_external_url("https://kick.com/following");
                 }
@@ -3074,15 +3067,14 @@ impl KickApp {
                 } else {
                     "> IMPORTACIÓN AVANZADA (COOKIE F12)"
                 };
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 26.0],
-                        Button::new(theme::mono(adv_lbl, 10.0, theme::TEXT_SECONDARY))
-                            .fill(theme::BG_CONTROL)
-                            .stroke(Stroke::new(1.0_f32, theme::BORDER_HAIRLINE))
-                            .corner_radius(CornerRadius::ZERO),
-                    )
-                    .clicked()
+                if theme::hud_button_sized(
+                    ui,
+                    [ui.available_width(), 26.0],
+                    adv_lbl,
+                    10.0,
+                    true,
+                )
+                .clicked()
                 {
                     self.advanced_import_open = !self.advanced_import_open;
                 }

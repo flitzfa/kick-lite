@@ -141,32 +141,124 @@ pub fn mono_bold(text: impl Into<String>, size: f32, color: Color32) -> RichText
 }
 
 pub fn hud_button(ui: &mut Ui, label: &str, active: bool) -> Response {
+    hud_button_impl(ui, None, label, 11.0, active, false)
+}
+
+pub fn hud_button_sized(
+    ui: &mut Ui,
+    size: impl Into<egui::Vec2>,
+    label: &str,
+    font_size: f32,
+    muted: bool,
+) -> Response {
+    hud_button_impl(ui, Some(size.into()), label, font_size, false, muted)
+}
+
+fn hud_button_impl(
+    ui: &mut Ui,
+    size: Option<egui::Vec2>,
+    label: &str,
+    font_size: f32,
+    active: bool,
+    muted: bool,
+) -> Response {
     let (fill, stroke_col, txt_col) = if active {
         (BG_VOID, BORDER_ACTIVE, SPECTRAL_CYAN)
+    } else if muted {
+        (BG_CONTROL, BORDER_HAIRLINE, TEXT_SECONDARY)
     } else {
         (BG_CONTROL, BORDER_HAIRLINE, TEXT_PRIMARY)
     };
-    ui.add(
-        Button::new(mono_bold(label, 11.0, txt_col))
-            .fill(fill)
-            .stroke(Stroke::new(1.0_f32, stroke_col))
-            .corner_radius(CornerRadius::ZERO),
-    )
+    let resp = ui
+        .scope(|ui| {
+            let w = &mut ui.visuals_mut().widgets;
+            w.inactive.weak_bg_fill = fill;
+            w.inactive.bg_fill = fill;
+            w.inactive.bg_stroke = Stroke::new(1.0_f32, stroke_col);
+            w.hovered.weak_bg_fill = BG_CONTROL_HOVER;
+            w.hovered.bg_fill = BG_CONTROL_HOVER;
+            w.hovered.bg_stroke = Stroke::new(1.0_f32, SPECTRAL_CYAN);
+            w.hovered.expansion = 0.0;
+            w.active.weak_bg_fill = BG_VOID;
+            w.active.bg_fill = BG_VOID;
+            w.active.bg_stroke = Stroke::new(1.0_f32, SPECTRAL_CYAN);
+            w.active.expansion = 0.0;
+
+            let text = if muted {
+                mono(label, font_size, txt_col)
+            } else {
+                mono_bold(label, font_size, txt_col)
+            };
+            let btn = Button::new(text).corner_radius(CornerRadius::ZERO);
+            if let Some(sz) = size {
+                ui.add_sized(sz, btn)
+            } else {
+                ui.add(btn)
+            }
+        })
+        .inner;
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
-    let (fill, txt_col, stroke_col) = if enabled {
-        (TEXT_PRIMARY, BG_VOID, TEXT_PRIMARY)
+    primary_button_impl(ui, None, label, enabled)
+}
+
+pub fn primary_button_sized(
+    ui: &mut Ui,
+    size: impl Into<egui::Vec2>,
+    label: &str,
+    enabled: bool,
+) -> Response {
+    primary_button_impl(ui, Some(size.into()), label, enabled)
+}
+
+fn primary_button_impl(
+    ui: &mut Ui,
+    size: Option<egui::Vec2>,
+    label: &str,
+    enabled: bool,
+) -> Response {
+    let resp = ui
+        .scope(|ui| {
+            let w = &mut ui.visuals_mut().widgets;
+            if enabled {
+                w.inactive.weak_bg_fill = TEXT_PRIMARY;
+                w.inactive.bg_fill = TEXT_PRIMARY;
+                w.inactive.bg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+                w.hovered.weak_bg_fill = SPECTRAL_CYAN;
+                w.hovered.bg_fill = SPECTRAL_CYAN;
+                w.hovered.bg_stroke = Stroke::new(1.0_f32, SPECTRAL_CYAN);
+                w.hovered.expansion = 0.0;
+                w.active.weak_bg_fill = Color32::from_rgb(0x00, 0xA8, 0xC8);
+                w.active.bg_fill = Color32::from_rgb(0x00, 0xA8, 0xC8);
+                w.active.bg_stroke = Stroke::new(1.0_f32, SPECTRAL_CYAN);
+                w.active.expansion = 0.0;
+            } else {
+                w.noninteractive.weak_bg_fill = BG_CONTROL;
+                w.noninteractive.bg_fill = BG_CONTROL;
+                w.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_TICK);
+                w.inactive.weak_bg_fill = BG_CONTROL;
+                w.inactive.bg_fill = BG_CONTROL;
+                w.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_TICK);
+            }
+            let txt_col = if enabled { BG_VOID } else { TEXT_MUTED };
+            let btn = Button::new(mono_bold(label, 11.0, txt_col)).corner_radius(CornerRadius::ZERO);
+            ui.add_enabled_ui(enabled, |ui| {
+                if let Some(sz) = size {
+                    ui.add_sized(sz, btn)
+                } else {
+                    ui.add(btn)
+                }
+            })
+            .inner
+        })
+        .inner;
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
-        (BG_CONTROL, TEXT_MUTED, BORDER_TICK)
-    };
-    ui.add_enabled(
-        enabled,
-        Button::new(mono_bold(label, 11.0, txt_col))
-            .fill(fill)
-            .stroke(Stroke::new(1.0_f32, stroke_col))
-            .corner_radius(CornerRadius::ZERO),
-    )
+        resp
+    }
 }
 
 /// Sharp 0px Binary Telemetry volume slider (replaces egui's default round knob).
@@ -219,12 +311,39 @@ pub fn hud_slider(ui: &mut Ui, value: &mut f64, width: f32) -> bool {
 }
 
 pub fn danger_button(ui: &mut Ui, label: &str) -> Response {
-    ui.add(
-        Button::new(mono_bold(label, 11.0, SPECTRAL_RED))
-            .fill(BG_VOID)
-            .stroke(Stroke::new(1.0_f32, SPECTRAL_RED))
-            .corner_radius(CornerRadius::ZERO),
-    )
+    danger_button_impl(ui, None, label)
+}
+
+pub fn danger_button_sized(ui: &mut Ui, size: impl Into<egui::Vec2>, label: &str) -> Response {
+    danger_button_impl(ui, Some(size.into()), label)
+}
+
+fn danger_button_impl(ui: &mut Ui, size: Option<egui::Vec2>, label: &str) -> Response {
+    let resp = ui
+        .scope(|ui| {
+            let w = &mut ui.visuals_mut().widgets;
+            w.inactive.weak_bg_fill = BG_VOID;
+            w.inactive.bg_fill = BG_VOID;
+            w.inactive.bg_stroke = Stroke::new(1.0_f32, SPECTRAL_RED);
+            w.hovered.weak_bg_fill = Color32::from_rgb(0x2E, 0x0C, 0x0C);
+            w.hovered.bg_fill = Color32::from_rgb(0x2E, 0x0C, 0x0C);
+            w.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0xFF, 0x52, 0x52));
+            w.hovered.expansion = 0.0;
+            w.active.weak_bg_fill = Color32::from_rgb(0x4A, 0x10, 0x10);
+            w.active.bg_fill = Color32::from_rgb(0x4A, 0x10, 0x10);
+            w.active.bg_stroke = Stroke::new(1.0_f32, SPECTRAL_RED);
+            w.active.expansion = 0.0;
+
+            let btn = Button::new(mono_bold(label, 11.0, SPECTRAL_RED))
+                .corner_radius(CornerRadius::ZERO);
+            if let Some(sz) = size {
+                ui.add_sized(sz, btn)
+            } else {
+                ui.add(btn)
+            }
+        })
+        .inner;
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub fn signal_badge(ui: &mut Ui, label: &str, accent: Color32) {
