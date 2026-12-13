@@ -12,8 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
     self, Align, Button, Color32, ColorImage, ComboBox, CornerRadius, Frame, Image, Key, Layout,
-    Margin, RichText, ScrollArea, Sense, Slider, Stroke, TextEdit, TextureHandle, TextureOptions,
-    Ui, Vec2, ViewportCommand,
+    Margin, RichText, ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Ui, Vec2,
+    ViewportCommand,
 };
 use kick_api::oauth::{
     OAUTH_REDIRECT_URI, OAuthError, OAuthTokens, refresh_access_token, run_oauth_login,
@@ -38,9 +38,9 @@ const CACHE_PRESETS: &[u32] = &[4, 8, 12, 20];
 const MAX_CHAT_MESSAGES: usize = 150;
 const MAX_CACHED_EMOTES: usize = 120;
 
-const TOP_BAR_HEIGHT: f32 = 52.0;
-const BOTTOM_BAR_HEIGHT: f32 = 88.0;
-const MINI_BAR_HEIGHT: f32 = 42.0;
+const TOP_BAR_HEIGHT: f32 = 48.0;
+const BOTTOM_BAR_HEIGHT: f32 = 76.0;
+const MINI_BAR_HEIGHT: f32 = 40.0;
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 fn load_app_icon() -> Option<egui::IconData> {
@@ -1249,8 +1249,10 @@ impl KickApp {
                 250.0
             };
             let resp = ui.add_sized(
-                [input_w, 30.0],
+                [input_w, 26.0],
                 TextEdit::singleline(&mut self.channel_input)
+                    .vertical_align(Align::Center)
+                    .margin(Margin::symmetric(8, 5))
                     .hint_text("BUSCAR CANAL DE KICK...")
                     .font(egui::FontId::monospace(12.0)),
             );
@@ -1823,11 +1825,8 @@ impl KickApp {
             }
 
             let mut vol = self.volume;
-            ui.spacing_mut().slider_width = if avail_w > 520.0 { 75.0 } else { 52.0 };
-            if ui
-                .add(Slider::new(&mut vol, 0.0..=100.0).show_value(false))
-                .changed()
-            {
+            let slider_w = if avail_w > 520.0 { 78.0 } else { 54.0 };
+            if theme::hud_slider(ui, &mut vol, slider_w) {
                 self.set_volume(vol);
             }
             ui.label(theme::mono(
@@ -1937,11 +1936,8 @@ impl KickApp {
                 }
 
                 let mut vol = self.volume;
-                ui.spacing_mut().slider_width = if avail_w > 760.0 { 100.0 } else { 72.0 };
-                if ui
-                    .add(Slider::new(&mut vol, 0.0..=100.0).show_value(false))
-                    .changed()
-                {
+                let slider_w = if avail_w > 760.0 { 104.0 } else { 74.0 };
+                if theme::hud_slider(ui, &mut vol, slider_w) {
                     self.set_volume(vol);
                 }
                 ui.label(theme::mono(
@@ -2096,37 +2092,42 @@ impl KickApp {
         let footer_h = 74.0 + picker_h + preview_h + error_h;
         let feed_h = (ui.available_height() - footer_h).max(80.0);
 
-        // Chat Message Feed
+        // Chat Message Feed (always occupies exact `feed_h` so the footer stays pinned to the bottom!)
+        let feed_w = ui.available_width();
+        let (feed_rect, _) = ui.allocate_exact_size(Vec2::new(feed_w, feed_h), Sense::hover());
+        let mut feed_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(feed_rect)
+                .layout(Layout::top_down(Align::LEFT)),
+        );
         if self.chat_messages.is_empty() {
-            ui.allocate_ui_with_layout(
-                Vec2::new(ui.available_width(), feed_h),
-                Layout::centered_and_justified(egui::Direction::TopDown),
-                |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.label(theme::mono_bold(
-                            "NO SIGNAL // CHAT",
-                            12.0,
-                            theme::TEXT_SECONDARY,
-                        ));
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(
-                                "Abrí un canal en vivo para recibir mensajes y emotes animados de 7TV.",
-                            )
-                            .size(11.0)
-                            .color(theme::TEXT_MUTED),
-                        );
-                    });
-                },
+            let painter = feed_ui.painter_at(feed_rect);
+            painter.text(
+                egui::pos2(feed_rect.center().x, feed_rect.center().y - 12.0),
+                egui::Align2::CENTER_CENTER,
+                "NO SIGNAL // CHAT",
+                egui::FontId::monospace(12.0),
+                theme::TEXT_SECONDARY,
+            );
+            painter.text(
+                egui::pos2(feed_rect.center().x, feed_rect.center().y + 10.0),
+                egui::Align2::CENTER_CENTER,
+                "Abrí un canal en vivo para recibir mensajes y emotes 7TV.",
+                egui::FontId::proportional(11.0),
+                theme::TEXT_MUTED,
             );
         } else {
+            let msg_w = (feed_w - 12.0).max(160.0);
             ScrollArea::vertical()
                 .id_salt("chat_feed_scroll")
+                .hscroll(false)
                 .max_height(feed_h)
                 .auto_shrink([false, false])
                 .stick_to_bottom(self.chat_autoscroll)
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
+                .show(&mut feed_ui, |ui| {
+                    ui.set_width(msg_w);
+                    ui.set_max_width(msg_w);
+                    ui.spacing_mut().item_spacing.y = 3.0;
                     for (idx, msg) in self.chat_messages.iter().enumerate() {
                         let row_bg = if idx % 2 == 0 {
                             theme::BG_PANEL
@@ -2137,7 +2138,8 @@ impl KickApp {
                             .fill(row_bg)
                             .inner_margin(Margin::symmetric(6, 4))
                             .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
+                                ui.set_min_width((msg_w - 12.0).max(120.0));
+                                ui.set_max_width((msg_w - 12.0).max(120.0));
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
                                     ui.label(
@@ -2160,7 +2162,11 @@ impl KickApp {
                                             ChatSegment::Emote { key, name, .. } => {
                                                 if let Some(uploaded) = self.emote_cache.get(key) {
                                                     let tex = uploaded.texture_at(elapsed_ms);
-                                                    let size = uploaded.size_for_height(24.0);
+                                                    let mut size = uploaded.size_for_height(22.0);
+                                                    if size.x > 54.0 {
+                                                        let s = 54.0 / size.x;
+                                                        size *= s;
+                                                    }
                                                     ui.add(Image::from_texture((tex.id(), size)))
                                                         .on_hover_text(name);
                                                 } else {
@@ -2277,6 +2283,8 @@ impl KickApp {
                     can_chat,
                     TextEdit::singleline(&mut self.chat_input)
                         .desired_width(input_w)
+                        .vertical_align(Align::Center)
+                        .margin(Margin::symmetric(8, 5))
                         .hint_text("TX // MENSAJE AL CHAT...")
                         .font(egui::FontId::monospace(11.0)),
                 );
@@ -2456,15 +2464,25 @@ impl KickApp {
 
         ui.add_space(6.0);
 
+        // Fixed inner width reserving 12px for the vertical scrollbar so rows NEVER grow or clip
+        let list_w = (ui.available_width() - 12.0).max(160.0);
+        let x_btn_w = 28.0_f32;
+        let card_outer_w = (list_w - x_btn_w - 6.0).max(120.0);
+        let card_inner_w = (card_outer_w - 18.0).max(100.0);
+
         ScrollArea::vertical()
             .id_salt("favs_sidebar_scroll")
+            .hscroll(false)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.set_width(list_w);
+                ui.set_max_width(list_w);
                 ui.spacing_mut().item_spacing.y = 6.0;
 
                 if self.config.favorites.is_empty() {
                     theme::module_card().show(ui, |ui| {
-                        ui.set_width(ui.available_width());
+                        ui.set_min_width((list_w - 22.0).max(120.0));
+                        ui.set_max_width((list_w - 22.0).max(120.0));
                         ui.label(theme::mono(
                             "Sin favoritos todavía. Usá '+ FAV' arriba o agregalos en [SYS].",
                             11.0,
@@ -2492,7 +2510,6 @@ impl KickApp {
 
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            let card_w = (ui.available_width() - 32.0).max(120.0);
 
                             let frame_resp = Frame::new()
                                 .fill(theme::BG_CARD)
@@ -2506,7 +2523,8 @@ impl KickApp {
                                 ))
                                 .inner_margin(Margin::symmetric(8, 7))
                                 .show(ui, |ui| {
-                                    ui.set_width(card_w - 16.0);
+                                    ui.set_min_width(card_inner_w);
+                                    ui.set_max_width(card_inner_w);
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 3.0;
                                         ui.horizontal(|ui| {
@@ -2520,7 +2538,7 @@ impl KickApp {
                                                 6.0,
                                             );
                                             ui.label(theme::mono_bold(
-                                                truncate_chars(&slug.to_uppercase(), 16),
+                                                truncate_chars(&slug.to_uppercase(), 15),
                                                 12.0,
                                                 if is_live {
                                                     theme::TEXT_PRIMARY
@@ -2543,7 +2561,7 @@ impl KickApp {
                                                         ui.label(theme::mono(
                                                             "OFF",
                                                             10.0,
-                                                            theme::TEXT_DISABLED,
+                                                            theme::TEXT_MUTED,
                                                         ));
                                                     }
                                                 },
@@ -2554,7 +2572,7 @@ impl KickApp {
                                             && let Some(c) = cat
                                         {
                                             ui.label(theme::mono(
-                                                truncate_chars(&c.to_uppercase(), 26),
+                                                truncate_chars(&c.to_uppercase(), 24),
                                                 10.0,
                                                 theme::SPECTRAL_GREEN,
                                             ));
@@ -2581,7 +2599,16 @@ impl KickApp {
                                 launch_slug = Some(slug.clone());
                             }
 
-                            if theme::danger_button(ui, "X").clicked() {
+                            if ui
+                                .add_sized(
+                                    [x_btn_w, frame_resp.rect.height().max(26.0)],
+                                    Button::new(theme::mono_bold("X", 11.0, theme::SPECTRAL_RED))
+                                        .fill(theme::BG_VOID)
+                                        .stroke(Stroke::new(1.0_f32, theme::SPECTRAL_RED))
+                                        .corner_radius(CornerRadius::ZERO),
+                                )
+                                .clicked()
+                            {
                                 remove_slug = Some(slug);
                             }
                         });
@@ -2611,9 +2638,9 @@ impl KickApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let btn_w = if already_fav {
-                                ui.available_width()
+                                list_w
                             } else {
-                                (ui.available_width() - 32.0).max(100.0)
+                                (list_w - x_btn_w - 6.0).max(100.0)
                             };
                             if ui
                                 .add_sized(
@@ -2631,7 +2658,21 @@ impl KickApp {
                             {
                                 launch_slug = Some(slug.clone());
                             }
-                            if !already_fav && theme::hud_button(ui, "+", false).clicked() {
+                            if !already_fav
+                                && ui
+                                    .add_sized(
+                                        [x_btn_w, 26.0],
+                                        Button::new(theme::mono_bold(
+                                            "+",
+                                            11.0,
+                                            theme::TEXT_PRIMARY,
+                                        ))
+                                        .fill(theme::BG_CONTROL)
+                                        .stroke(Stroke::new(1.0_f32, theme::BORDER_HAIRLINE))
+                                        .corner_radius(CornerRadius::ZERO),
+                                    )
+                                    .clicked()
+                            {
                                 add_fav_slug = Some(slug);
                             }
                         });
@@ -2653,10 +2694,14 @@ impl KickApp {
     }
 
     fn ui_sys_tab(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let content_w = (ui.available_width() - 12.0).max(160.0);
         ScrollArea::vertical()
             .id_salt("sys_sidebar_scroll")
+            .hscroll(false)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.set_width(content_w);
+                ui.set_max_width(content_w);
                 ui.spacing_mut().item_spacing.y = 8.0;
 
                 // 1. LOW-RAM PROFILE
@@ -2789,8 +2834,8 @@ impl KickApp {
                     };
                     if ui
                         .add_sized(
-                            [ui.available_width(), 24.0],
-                            Button::new(theme::mono(toggle_lbl, 10.0, theme::TEXT_MUTED))
+                            [ui.available_width(), 26.0],
+                            Button::new(theme::mono(toggle_lbl, 10.0, theme::TEXT_SECONDARY))
                                 .fill(theme::BG_CONTROL)
                                 .stroke(Stroke::new(1.0_f32, theme::BORDER_HAIRLINE))
                                 .corner_radius(CornerRadius::ZERO),
@@ -3031,8 +3076,8 @@ impl KickApp {
                 };
                 if ui
                     .add_sized(
-                        [ui.available_width(), 24.0],
-                        Button::new(theme::mono(adv_lbl, 10.0, theme::TEXT_MUTED))
+                        [ui.available_width(), 26.0],
+                        Button::new(theme::mono(adv_lbl, 10.0, theme::TEXT_SECONDARY))
                             .fill(theme::BG_CONTROL)
                             .stroke(Stroke::new(1.0_f32, theme::BORDER_HAIRLINE))
                             .corner_radius(CornerRadius::ZERO),

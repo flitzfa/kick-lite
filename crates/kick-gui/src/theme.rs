@@ -122,6 +122,8 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.scroll.bar_width = 6.0;
+    style.spacing.scroll.bar_inner_margin = 4.0;
+    style.spacing.scroll.bar_outer_margin = 2.0;
     style.spacing.scroll.floating = false;
     ctx.set_style(style);
 }
@@ -156,7 +158,7 @@ pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     let (fill, txt_col, stroke_col) = if enabled {
         (TEXT_PRIMARY, BG_VOID, TEXT_PRIMARY)
     } else {
-        (BG_CONTROL, TEXT_DISABLED, BORDER_HAIRLINE)
+        (BG_CONTROL, TEXT_MUTED, BORDER_TICK)
     };
     ui.add_enabled(
         enabled,
@@ -165,6 +167,55 @@ pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
             .stroke(Stroke::new(1.0_f32, stroke_col))
             .corner_radius(CornerRadius::ZERO),
     )
+}
+
+/// Sharp 0px Binary Telemetry volume slider (replaces egui's default round knob).
+pub fn hud_slider(ui: &mut Ui, value: &mut f64, width: f32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::click_and_drag());
+    let mut changed = false;
+    if (resp.clicked() || resp.dragged())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let t = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let new_val = (t as f64 * 100.0).round();
+        if (new_val - *value).abs() >= 0.5 {
+            *value = new_val;
+            changed = true;
+        }
+    }
+
+    let painter = ui.painter();
+    let track_h = 4.0_f32;
+    let cy = rect.center().y;
+    let track = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), cy - track_h * 0.5),
+        egui::pos2(rect.right(), cy + track_h * 0.5),
+    );
+    painter.rect_filled(track, CornerRadius::ZERO, BG_CONTROL_HOVER);
+
+    let frac = (*value as f32 / 100.0).clamp(0.0, 1.0);
+    let fill_x = rect.left() + rect.width() * frac;
+    let filled = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), cy - track_h * 0.5),
+        egui::pos2(fill_x, cy + track_h * 0.5),
+    );
+    painter.rect_filled(filled, CornerRadius::ZERO, SPECTRAL_CYAN);
+
+    let thumb_w = 6.0_f32;
+    let thumb_h = 14.0_f32;
+    let tx = fill_x.clamp(rect.left() + thumb_w * 0.5, rect.right() - thumb_w * 0.5);
+    let thumb = egui::Rect::from_center_size(egui::pos2(tx, cy), egui::vec2(thumb_w, thumb_h));
+    let thumb_col = if resp.hovered() || resp.dragged() {
+        SPECTRAL_CYAN
+    } else {
+        TEXT_PRIMARY
+    };
+    painter.rect_filled(thumb, CornerRadius::ZERO, thumb_col);
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    changed
 }
 
 pub fn danger_button(ui: &mut Ui, label: &str) -> Response {
