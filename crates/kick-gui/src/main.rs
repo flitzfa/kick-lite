@@ -197,6 +197,11 @@ struct KickApp {
     emote_picker_query: String,
     emote_picker_page: usize,
 
+    // Emote Tab / arrow autocomplete state
+    emote_ac_open: bool,
+    emote_ac_idx: usize,
+    emote_ac_last_token: String,
+
     // Live channel previews (favorites + history thumbnails)
     channel_previews: HashMap<String, ChannelPreview>,
     previews_loading: bool,
@@ -305,6 +310,9 @@ impl KickApp {
             emote_picker_tab: EmotePickerTab::SevenTv,
             emote_picker_query: String::new(),
             emote_picker_page: 0,
+            emote_ac_open: false,
+            emote_ac_idx: 0,
+            emote_ac_last_token: String::new(),
             channel_previews: HashMap::new(),
             previews_loading: false,
             import_token_input: String::new(),
@@ -358,6 +366,9 @@ impl KickApp {
         self.emote_picker_open = false;
         self.emote_picker_query.clear();
         self.emote_picker_page = 0;
+        self.emote_ac_open = false;
+        self.emote_ac_idx = 0;
+        self.emote_ac_last_token.clear();
         self.chat_send_error = None;
     }
 
@@ -815,11 +826,63 @@ impl KickApp {
         });
     }
 
+    fn current_chat_token(&self) -> Option<(usize, &str)> {
+        if self.chat_input.is_empty()
+            || self
+                .chat_input
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_whitespace())
+        {
+            return None;
+        }
+        let start = self
+            .chat_input
+            .rfind(|c: char| c.is_whitespace())
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let token = &self.chat_input[start..];
+        if token.is_empty() {
+            None
+        } else {
+            Some((start, token))
+        }
+    }
+
+    fn apply_emote_completion(&mut self, ctx: &egui::Context, emote: &EmoteInfo) {
+        let composer_id = egui::Id::new("chat_composer_input");
+        if let Some((start, _)) = self.current_chat_token() {
+            self.chat_input.truncate(start);
+        } else if !self.chat_input.is_empty() && !self.chat_input.ends_with(' ') {
+            self.chat_input.push(' ');
+        }
+        self.chat_input.push_str(&emote.insert_text);
+        self.chat_input.push(' ');
+        self.emote_ac_open = false;
+        self.emote_ac_idx = 0;
+        self.emote_ac_last_token.clear();
+
+        // Move caret to end of text and keep focus on the chat composer
+        let char_len = self.chat_input.chars().count();
+        if let Some(mut state) = egui::TextEdit::load_state(ctx, composer_id) {
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(char_len),
+                )));
+            state.store(ctx, composer_id);
+        }
+        ctx.memory_mut(|m| m.request_focus(composer_id));
+    }
+
     fn send_chat_message(&mut self, ctx: &egui::Context) {
-        let content = self.chat_input.trim().to_string();
-        if content.is_empty() || self.chat_sending {
+        let raw_content = self.chat_input.trim().to_string();
+        if raw_content.is_empty() || self.chat_sending {
             return;
         }
+        let content = self.emote_set.expand_for_kick_send(&raw_content);
+        self.emote_ac_open = false;
+        self.emote_ac_idx = 0;
         let Some(stream) = &self.active else {
             return;
         };
@@ -2201,8 +2264,191 @@ impl KickApp {
                     ui.label(theme::mono(err, 10.0, theme::SPECTRAL_RED));
                 }
 
-                // Chat Composer (OAuth) with permanent stable ID so focus NEVER drops when preview/picker toggles!
                 let is_logged_in = self.config.oauth_tokens.is_some();
+                let can_chat = is_logged_in && self.active.is_some() && !self.chat_sending;
+                let composer_id = egui::Id::new("chat_composer_input");
+                let composer_focused = ctx.memory(|m| m.has_focus(composer_id));
+
+                // Compute / update emote autocomplete suggestions (Tab or `:prefix`)
+                let mut ac_suggestions: Vec<EmoteInfo> = Vec::new();
+                if can_chat {
+                    if let Some((_, tok)) = self.current_chat_token() {
+                        let tok_owned = tok.to_string();
+                        if tok_owned != self.emote_ac_last_token {
+                            self.emote_ac_last_token = tok_owned.clone();
+                            self.emote_ac_idx = 0;
+                            if tok_owned.starts_with(':') && tok_owned.len() >= 2 {
+                                self.emote_ac_open = true;
+                            }
+                        }
+                        if self.emote_ac_open {
+                            ac_suggestions = self.emote_set.suggest_emotes(&tok_owned, 6);
+                            if ac_suggestions.is_empty() {
+                                self.emote_ac_open = false;
+                            } else {
+                                if self.emote_ac_idx >= ac_suggestions.len() {
+                                    self.emote_ac_idx = 0;
+                                }
+                                self.queue_emote_info_downloads(ctx, &ac_suggestions);
+                            }
+                        }
+                    } else {
+                        self.emote_ac_open = false;
+                        self.emote_ac_idx = 0;
+                        self.emote_ac_last_token.clear();
+                    }
+
+                    // Consume Tab / ArrowUp / ArrowDown / Enter / Escape BEFORE TextEdit sees them
+                    if composer_focused {
+                        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab)) {
+                            if self.emote_ac_open && !ac_suggestions.is_empty() {
+                                let chosen = ac_suggestions[self.emote_ac_idx].clone();
+                                self.apply_emote_completion(ctx, &chosen);
+                                ac_suggestions.clear();
+                            } else if let Some((_, tok)) = self.current_chat_token() {
+                                let matches = self.emote_set.suggest_emotes(tok, 6);
+                                if matches.len() == 1 {
+                                    self.apply_emote_completion(ctx, &matches[0]);
+                                } else if !matches.is_empty() {
+                                    self.emote_ac_open = true;
+                                    self.emote_ac_idx = 0;
+                                    self.queue_emote_info_downloads(ctx, &matches);
+                                    ac_suggestions = matches;
+                                }
+                            }
+                        }
+
+                        if self.emote_ac_open && !ac_suggestions.is_empty() {
+                            if ctx.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)
+                            }) {
+                                self.emote_ac_idx =
+                                    (self.emote_ac_idx + 1) % ac_suggestions.len();
+                            }
+                            if ctx.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)
+                            }) {
+                                self.emote_ac_idx = if self.emote_ac_idx == 0 {
+                                    ac_suggestions.len() - 1
+                                } else {
+                                    self.emote_ac_idx - 1
+                                };
+                            }
+                            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
+                                let chosen = ac_suggestions[self.emote_ac_idx].clone();
+                                self.apply_emote_completion(ctx, &chosen);
+                                ac_suggestions.clear();
+                            }
+                            if ctx.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, Key::Escape)
+                            }) {
+                                self.emote_ac_open = false;
+                                ac_suggestions.clear();
+                            }
+                        }
+                    }
+                }
+
+                // Autocomplete Suggestion Popup (above composer, auto-measured by TopBottomPanel)
+                if self.emote_ac_open && !ac_suggestions.is_empty() {
+                    let mut clicked_emote: Option<EmoteInfo> = None;
+                    let popup_w = (ui.available_width() - 12.0).max(140.0);
+                    Frame::new()
+                        .fill(theme::BG_VOID)
+                        .stroke(Stroke::new(1.0_f32, theme::SPECTRAL_CYAN))
+                        .inner_margin(Margin::same(5))
+                        .show(ui, |ui| {
+                            ui.set_min_width(popup_w);
+                            ui.set_max_width(popup_w);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(theme::mono(
+                                    "EMOTES // ↑↓ MOVER • TAB/ENTER ELEGIR • ESC",
+                                    9.0,
+                                    theme::TEXT_MUTED,
+                                ));
+                                ui.add_space(2.0);
+                                for (idx, item) in ac_suggestions.iter().enumerate() {
+                                    let selected = idx == self.emote_ac_idx;
+                                    let row_bg = if selected {
+                                        Color32::from_rgb(0x14, 0x22, 0x2A)
+                                    } else {
+                                        theme::BG_PANEL
+                                    };
+                                    let row_stroke = if selected {
+                                        Stroke::new(1.0_f32, theme::SPECTRAL_CYAN)
+                                    } else {
+                                        Stroke::new(1.0_f32, theme::BORDER_HAIRLINE)
+                                    };
+                                    let row_resp = Frame::new()
+                                        .fill(row_bg)
+                                        .stroke(row_stroke)
+                                        .inner_margin(Margin::symmetric(6, 3))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width((popup_w - 14.0).max(120.0));
+                                            ui.set_max_width((popup_w - 14.0).max(120.0));
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                if let Some(uploaded) =
+                                                    self.emote_cache.get(&item.key)
+                                                {
+                                                    let tex = uploaded.texture_at(elapsed_ms);
+                                                    let mut sz = uploaded.size_for_height(20.0);
+                                                    if sz.x > 38.0 {
+                                                        sz *= 38.0 / sz.x;
+                                                    }
+                                                    ui.add(Image::from_texture((tex.id(), sz)));
+                                                } else {
+                                                    ui.allocate_exact_size(
+                                                        Vec2::new(20.0, 20.0),
+                                                        Sense::hover(),
+                                                    );
+                                                }
+                                                ui.label(theme::mono_bold(
+                                                    truncate_chars(&item.name, 20),
+                                                    11.0,
+                                                    if selected {
+                                                        theme::SPECTRAL_CYAN
+                                                    } else {
+                                                        theme::TEXT_PRIMARY
+                                                    },
+                                                ));
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        let (tag, col) = if item.is_kick_native {
+                                                            ("KICK", theme::SPECTRAL_GREEN)
+                                                        } else {
+                                                            ("7TV", theme::SPECTRAL_CYAN)
+                                                        };
+                                                        ui.label(theme::mono(tag, 9.0, col));
+                                                    },
+                                                );
+                                            });
+                                        })
+                                        .response;
+
+                                    let interact = ui.interact(
+                                        row_resp.rect,
+                                        ui.id().with(("ac_row", idx, &item.key)),
+                                        Sense::click(),
+                                    );
+                                    if interact.hovered() {
+                                        self.emote_ac_idx = idx;
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if interact.clicked() {
+                                        clicked_emote = Some(item.clone());
+                                    }
+                                }
+                            });
+                        });
+                    if let Some(em) = clicked_emote {
+                        self.apply_emote_completion(ctx, &em);
+                    }
+                }
+
+                // Chat Composer (OAuth) with permanent stable ID so focus NEVER drops when preview/picker toggles!
                 if !is_logged_in {
                     if theme::hud_button_sized(
                         ui,
@@ -2217,8 +2463,6 @@ impl KickApp {
                         self.oauth_setup_open = true;
                     }
                 } else {
-                    let can_chat = self.active.is_some() && !self.chat_sending;
-                    let composer_id = egui::Id::new("chat_composer_input");
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if theme::hud_button(ui, "EMOTES", self.emote_picker_open).clicked() {
@@ -2236,10 +2480,13 @@ impl KickApp {
                                 .desired_width(input_w)
                                 .vertical_align(Align::Center)
                                 .margin(Margin::symmetric(8, 5))
-                                .hint_text("TX // MENSAJE AL CHAT...")
+                                .hint_text("TX // MENSAJE (TAB = EMOTES)...")
                                 .font(egui::FontId::monospace(11.0)),
                         );
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && can_chat
+                        if resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(Key::Enter))
+                            && can_chat
+                            && !self.emote_ac_open
                         {
                             self.send_chat_message(ctx);
                             ctx.memory_mut(|m| m.request_focus(composer_id));

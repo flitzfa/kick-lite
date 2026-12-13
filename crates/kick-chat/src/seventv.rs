@@ -78,6 +78,37 @@ impl EmoteSet {
         (items[start..end].to_vec(), total)
     }
 
+    /// Returns ranked emote suggestions (7TV + Kick) matching `query` for Tab/arrow autocomplete.
+    /// Ranking: exact match > prefix match > substring match, then shorter name, then alphabetical.
+    pub fn suggest_emotes(&self, query: &str, limit: usize) -> Vec<EmoteInfo> {
+        let q = query.trim().trim_start_matches(':').to_ascii_lowercase();
+        if q.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        let mut scored: Vec<(u8, usize, String, EmoteInfo)> = Vec::new();
+
+        for emote in self.by_name.values().chain(self.kick_native.iter()) {
+            let lower = emote.name.to_ascii_lowercase();
+            let rank = if lower == q {
+                0
+            } else if lower.starts_with(&q) {
+                1
+            } else if lower.contains(&q) {
+                2
+            } else {
+                continue;
+            };
+            if seen.insert(lower.clone()) {
+                scored.push((rank, lower.len(), lower, emote.clone()));
+            }
+        }
+
+        scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+        scored.into_iter().take(limit).map(|(_, _, _, e)| e).collect()
+    }
+
     /// Finds a native Kick emote by `:Name:` shortcode (case-insensitive).
     pub fn get_kick_shortcode(&self, token: &str) -> Option<&EmoteInfo> {
         let name = token.strip_prefix(':')?.strip_suffix(':')?;
@@ -480,5 +511,35 @@ mod tests {
     fn sanitizes_invisible_chars_and_math_bold() {
         let input = "𝐔𝐍𝐄𝐓𝐄 \u{E0000} \u{034F} 𝟏𝟐𝟑";
         assert_eq!(sanitize_chat_text(input), "UNETE   123");
+    }
+
+    #[test]
+    fn suggests_emotes_ranked_by_exact_prefix_contains() {
+        let mut set = EmoteSet::default();
+        for name in ["SuperCat", "catJAM", "cat"] {
+            set.by_name.insert(
+                name.into(),
+                EmoteInfo {
+                    key: format!("7tv:{name}"),
+                    name: name.into(),
+                    insert_text: name.into(),
+                    url: String::new(),
+                    animated: false,
+                    is_kick_native: false,
+                },
+            );
+        }
+        set.kick_native.push(EmoteInfo {
+            key: "kick:1".into(),
+            name: "catDance".into(),
+            insert_text: ":catDance:".into(),
+            url: String::new(),
+            animated: false,
+            is_kick_native: true,
+        });
+
+        let res = set.suggest_emotes(":cat", 5);
+        let names: Vec<&str> = res.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["cat", "catJAM", "catDance", "SuperCat"]);
     }
 }
