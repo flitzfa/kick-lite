@@ -3,7 +3,7 @@
 //!   circular reticle, and multi-layer spectral waveform.
 
 use iced::mouse;
-use iced::widget::canvas::{self, Frame, Geometry, LineDash, Path, Stroke};
+use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke};
 use iced::{Color, Point, Rectangle, Renderer, Theme};
 
 use crate::theme;
@@ -42,9 +42,7 @@ impl<Message> canvas::Program<Message> for ScopeCanvas {
         let cy = h * 0.5;
         let t = self.elapsed_s;
 
-        // 1. Pure obsidian void background
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), theme::BG_VOID);
-
+        // 1. Background is already filled by `theme::scope_banner_style` quad (avoids double-painting 100k+ px).
         // 2. Perimeter 1px ruler ticks batched into a single crisp Path
         let ticks_path = Path::new(|b| {
             let mut x = 16.0;
@@ -55,7 +53,7 @@ impl<Message> canvas::Program<Message> for ScopeCanvas {
                 b.line_to(Point::new(x, len));
                 b.move_to(Point::new(x, h));
                 b.line_to(Point::new(x, h - len));
-                x += 16.0;
+                x += 24.0;
                 idx += 1;
             }
 
@@ -67,7 +65,7 @@ impl<Message> canvas::Program<Message> for ScopeCanvas {
                 b.line_to(Point::new(len, y));
                 b.move_to(Point::new(w, y));
                 b.line_to(Point::new(w - len, y));
-                y += 16.0;
+                y += 24.0;
                 idy += 1;
             }
         });
@@ -76,34 +74,25 @@ impl<Message> canvas::Program<Message> for ScopeCanvas {
             Stroke::default().with_color(theme::BORDER_TICK).with_width(1.0),
         );
 
-        // 3. Dashed crosshair axes (2px dash, 4px gap) + inner dashed reticle
-        let dash_stroke = Stroke {
-            style: canvas::Style::Solid(theme::BORDER_HAIRLINE),
-            width: 1.0,
-            line_dash: LineDash {
-                segments: &[2.0, 4.0],
-                offset: 0,
-            },
-            ..Stroke::default()
-        };
-        let crosshairs = Path::new(|b| {
+        // 3. Crisp solid hairline crosshairs + concentric scientific reticles
+        // (avoids tiny-skia's CPU-heavy LineDash path splitting on every frame).
+        let subtle_stroke = Stroke::default()
+            .with_color(Color {
+                a: 0.55,
+                ..theme::BORDER_HAIRLINE
+            })
+            .with_width(1.0);
+        let r_outer = (w.min(h) * 0.40).clamp(30.0, 170.0);
+        let r_inner = r_outer * 0.62;
+        let reticle_path = Path::new(|b| {
             b.move_to(Point::new(14.0, cy));
             b.line_to(Point::new(w - 14.0, cy));
             b.move_to(Point::new(cx, 14.0));
             b.line_to(Point::new(cx, h - 14.0));
+            b.circle(Point::new(cx, cy), r_outer);
+            b.circle(Point::new(cx, cy), r_inner);
         });
-        frame.stroke(&crosshairs, dash_stroke);
-
-        // 4. Concentric circular scientific reticles (scales cleanly for both banner & full stage)
-        let r_outer = (w.min(h) * 0.40).clamp(30.0, 170.0);
-        let r_inner = r_outer * 0.62;
-        frame.stroke(
-            &Path::circle(Point::new(cx, cy), r_outer),
-            Stroke::default()
-                .with_color(theme::BORDER_HAIRLINE)
-                .with_width(1.0),
-        );
-        frame.stroke(&Path::circle(Point::new(cx, cy), r_inner), dash_stroke);
+        frame.stroke(&reticle_path, subtle_stroke);
 
         // Orbiting phase nodes on the reticle
         let angle_a = t * 0.65;
@@ -124,7 +113,7 @@ impl<Message> canvas::Program<Message> for ScopeCanvas {
             (Color { a: 0.92, ..theme::SPECTRAL_CYAN }, 1.65, 2.2, 2.1, 1.5),
         ];
 
-        let step = 8.0_f32;
+        let step = 14.0_f32;
         for &(color, freq, speed, phase, stroke_w) in layers {
             let breathe = 0.82 + 0.18 * (t * 0.85 + phase).sin();
             let path = Path::new(|b| {

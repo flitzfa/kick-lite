@@ -186,10 +186,6 @@ pub fn live_led_style(alpha: f32) -> impl Fn(&Theme) -> container::Style {
             a: alpha.clamp(0.25, 1.0),
             ..SPECTRAL_RED
         })),
-        border: Border {
-            radius: 9999.0.into(),
-            ..Default::default()
-        },
         ..Default::default()
     }
 }
@@ -200,10 +196,6 @@ pub fn signal_led_style(color: Color, alpha: f32) -> impl Fn(&Theme) -> containe
             a: alpha.clamp(0.25, 1.0),
             ..color
         })),
-        border: Border {
-            radius: 9999.0.into(),
-            ..Default::default()
-        },
         ..Default::default()
     }
 }

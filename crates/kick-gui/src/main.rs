@@ -149,6 +149,7 @@ struct KickApp {
     video_zoom: f64,
     ctrl_pressed: bool,
     video_hovered: bool,
+    sidebar_hovered: bool,
     // Chat + 7TV state
     chat_rx: Option<mpsc::UnboundedReceiver<ChatEvent>>,
     chat_task: Option<JoinHandle<()>>,
@@ -206,6 +207,7 @@ enum Message {
     ExitFullscreen,
     ModifiersChanged(keyboard::Modifiers),
     VideoHovered(bool),
+    SidebarHovered(bool),
     MouseWheel(f32),
     ResetZoom,
     RefreshMetadataTick,
@@ -225,7 +227,7 @@ enum Message {
     RunImportBulk,
     FollowedImported(Result<Vec<String>, String>),
     RefreshPreviewsTick,
-    PreviewLoaded(String, ChannelInfo, Option<Vec<u8>>),
+    PreviewLoaded(String, ChannelInfo, Option<(u32, u32, Vec<u8>)>),
     ToggleEmotePicker,
     SelectEmotePickerTab(EmotePickerTab),
     EmotePickerQueryChanged(String),
@@ -306,6 +308,7 @@ impl KickApp {
                 video_zoom: 0.0,
                 ctrl_pressed: false,
                 video_hovered: false,
+                sidebar_hovered: false,
                 chat_rx: None,
                 chat_task: None,
                 chat_connected: false,
@@ -424,9 +427,16 @@ impl KickApp {
             let scope_visible = self.loading
                 || self.active.is_none()
                 || self.active.as_ref().is_some_and(|a| a.audio_only);
+            let browsing_sidebar =
+                self.sidebar_hovered && self.sidebar_tab != SidebarTab::Chat;
             let tick_ms = if scope_visible {
-                // Smooth ~30 FPS on the compact 116px banner (keeps tiny-skia CPU low so scrolling stays 100% fluid).
-                33
+                if browsing_sidebar {
+                    // Yield CPU while browsing/scrolling FAVS or SYS so scrolling stays 100% fluid.
+                    250
+                } else {
+                    // Smooth ~25 FPS on the compact 116px banner.
+                    40
+                }
             } else if m.is_mini {
                 350
             } else if self.has_animated_emotes
@@ -937,6 +947,10 @@ impl KickApp {
                 self.video_hovered = hovered;
                 Task::none()
             }
+            Message::SidebarHovered(hovered) => {
+                self.sidebar_hovered = hovered;
+                Task::none()
+            }
             Message::MouseWheel(dy) => {
                 let Some(active) = &self.active else {
                     return Task::none();
@@ -1184,14 +1198,16 @@ impl KickApp {
                             let Ok(info) = client.resolve_channel(&slug).await else {
                                 return None;
                             };
-                            let thumb_bytes = if info.is_live
+                            let thumb_rgba = if info.is_live
                                 && let Some(url) = info.thumbnail_url.as_deref()
                             {
-                                fetch_bytes_with_curl_fallback(&http, url).await
+                                fetch_bytes_with_curl_fallback(&http, url)
+                                    .await
+                                    .and_then(|raw| decode_preview_thumbnail(&raw, 244, 137))
                             } else {
                                 None
                             };
-                            Some((slug, info, thumb_bytes))
+                            Some((slug, info, thumb_rgba))
                         },
                         |opt| match opt {
                             Some((s, i, b)) => Message::PreviewLoaded(s, i, b),
@@ -1201,9 +1217,9 @@ impl KickApp {
                 }
                 Task::batch(tasks)
             }
-            Message::PreviewLoaded(slug, info, thumb_bytes) => {
+            Message::PreviewLoaded(slug, info, thumb_rgba) => {
                 self.previews_loading = false;
-                let thumbnail = thumb_bytes.map(image::Handle::from_bytes);
+                let thumbnail = thumb_rgba.map(|(w, h, px)| image::Handle::from_rgba(w, h, px));
                 self.channel_previews
                     .insert(slug, ChannelPreview { info, thumbnail });
                 Task::none()
@@ -1604,15 +1620,14 @@ impl KickApp {
 
     fn view_top_bar(&self, m: LayoutMetrics) -> Element<'_, Message> {
         let launch_target = self.channel_input.clone();
-        let t = self.anim_elapsed_ms as f32 / 1000.0;
-        let pulse = 0.55 + 0.45 * (t * 3.2).sin().abs();
 
-        // Live 4-byte hex micro-telemetry: active byte cycles across the spectral palette
+        // Live 4-byte hex micro-telemetry: quantized to 400ms steps so top bar stays idle between updates
+        let step_idx = (self.anim_elapsed_ms / 400) as usize;
         let hex_bytes = [
-            ((self.anim_elapsed_ms / 240) as u8).wrapping_add(0x88),
-            ((self.anim_elapsed_ms / 380) as u8).wrapping_add(0xBF),
-            ((self.anim_elapsed_ms / 190) as u8).wrapping_add(0x89),
-            ((self.anim_elapsed_ms / 510) as u8).wrapping_add(0xC1),
+            ((step_idx as u8).wrapping_mul(3)).wrapping_add(0x88),
+            ((step_idx as u8).wrapping_mul(5)).wrapping_add(0xBF),
+            ((step_idx as u8).wrapping_mul(7)).wrapping_add(0x89),
+            ((step_idx as u8).wrapping_mul(11)).wrapping_add(0xC1),
         ];
         const SPECTRAL_CYCLE: &[iced::Color] = &[
             theme::SPECTRAL_CYAN,
@@ -1623,7 +1638,6 @@ impl KickApp {
             theme::SPECTRAL_COBALT,
             theme::SPECTRAL_RED,
         ];
-        let step_idx = (self.anim_elapsed_ms / 360) as usize;
         let active_byte = step_idx % 4;
         let active_color = SPECTRAL_CYCLE[step_idx % SPECTRAL_CYCLE.len()];
         let mut hex_row = Row::new().spacing(5).align_y(Alignment::Center);
@@ -1657,8 +1671,8 @@ impl KickApp {
 
         let mut bar_row = row![
             row![
-                container(Space::new(8, 8))
-                    .style(theme::signal_led_style(status_led_color, pulse)),
+                container(Space::new(7, 7))
+                    .style(theme::signal_led_style(status_led_color, 1.0)),
                 text("KICK")
                     .font(theme::FONT_MONO_BOLD)
                     .size(18)
@@ -1939,7 +1953,6 @@ impl KickApp {
         .width(Length::Fill)
         .height(Length::Fixed(116.0));
 
-        let frame_num = ((elapsed_s * 60.0) as u32) % 1000;
         let banner_hud = column![
             row![
                 text("W = LOG(Z - P(T)) - LOG(Z + P(T))")
@@ -1947,7 +1960,7 @@ impl KickApp {
                     .size(10)
                     .color(theme::TEXT_MUTED),
                 Space::with_width(Length::Fill),
-                text(format!("F{frame_num:03}/999  OBSIDIAN HUD"))
+                text("SIG // OBSIDIAN HUD")
                     .font(theme::FONT_MONO)
                     .size(10)
                     .color(theme::TEXT_MUTED),
@@ -2569,12 +2582,16 @@ impl KickApp {
             SidebarTab::Settings => self.view_settings_tab(),
         };
 
-        container(column![tabs, horizontal_rule(1), body].spacing(10))
-            .padding(12)
-            .width(Length::Fixed(width))
-            .height(Length::Fill)
-            .style(theme::sidebar_style)
-            .into()
+        mouse_area(
+            container(column![tabs, horizontal_rule(1), body].spacing(10))
+                .padding(12)
+                .width(Length::Fixed(width))
+                .height(Length::Fill)
+                .style(theme::sidebar_style),
+        )
+        .on_enter(Message::SidebarHovered(true))
+        .on_exit(Message::SidebarHovered(false))
+        .into()
     }
 
     fn view_chat_tab(&self) -> Element<'_, Message> {
@@ -3604,6 +3621,19 @@ impl KickApp {
             .width(Length::Fill)
             .into()
     }
+}
+
+fn decode_preview_thumbnail(raw: &[u8], target_w: u32, target_h: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let img = ::image::load_from_memory(raw).ok()?;
+    let resized = img
+        .resize_to_fill(
+            target_w,
+            target_h,
+            ::image::imageops::FilterType::Triangle,
+        )
+        .into_rgba8();
+    let (w, h) = resized.dimensions();
+    Some((w, h, resized.into_raw()))
 }
 
 fn open_external_url(url: &str) {
