@@ -19,7 +19,7 @@ use kick_api::oauth::{
     OAUTH_REDIRECT_URI, OAuthError, OAuthTokens, refresh_access_token, run_oauth_login,
     send_chat_message,
 };
-use kick_api::{ChannelInfo, KickClient, StreamQuality, normalize_slug, select_quality};
+use kick_api::{ChannelInfo, KickClient, KickError, StreamQuality, normalize_slug, select_quality};
 use kick_chat::{
     ChatEvent, ChatMessage, ChatSegment, EmoteInfo, EmoteSet, parse_message_segments,
     spawn_chat_listener,
@@ -529,21 +529,32 @@ impl KickApp {
                 let info = client
                     .resolve_channel(&target)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| friendly_kick_error(&e, &target))?;
 
-                let playback_url = info
-                    .playback_url
-                    .as_deref()
-                    .ok_or_else(|| format!("El canal '{}' está offline.", info.slug))?;
+                if !info.is_live {
+                    return Err(format!(
+                        "El canal '{}' no está en vivo en este momento.",
+                        info.username
+                    ));
+                }
+
+                let playback_url = info.playback_url.as_deref().ok_or_else(|| {
+                    format!("El canal '{}' no está en vivo en este momento.", info.username)
+                })?;
 
                 let (qualities_res, emote_set) = tokio::join!(
                     client.fetch_qualities(playback_url),
                     EmoteSet::fetch_for_channel(&info.slug, info.user_id),
                 );
 
-                let qualities = qualities_res.map_err(|e| e.to_string())?;
-                let selected = select_quality(&qualities, &quality_pref)
-                    .ok_or_else(|| "No se encontraron calidades HLS.".to_string())?;
+                let qualities =
+                    qualities_res.map_err(|e| friendly_hls_error(&e, &info.username))?;
+                let selected = select_quality(&qualities, &quality_pref).ok_or_else(|| {
+                    format!(
+                        "No se pudo obtener la señal de '{}'. Probá de nuevo en unos segundos.",
+                        info.username
+                    )
+                })?;
 
                 let selected_idx = qualities
                     .iter()
@@ -567,7 +578,7 @@ impl KickApp {
 
                 let mpv = MpvPlayer::spawn(&selected.url, &profile)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| friendly_player_error(&e.to_string()))?;
 
                 let pid = mpv.pid();
                 let ipc_path = mpv.ipc_path().to_string();
@@ -1050,6 +1061,7 @@ impl KickApp {
                             self.set_video_visible(false);
                             self.active = None;
                             self.status_message = None;
+                            self.chat_status = "Sin chat".into();
                             self.error_message = Some(err);
                         }
                     }
@@ -1663,21 +1675,35 @@ impl KickApp {
                 Frame::new()
                     .inner_margin(Margin::symmetric(16, 14))
                     .show(ui, |ui| {
-                        // Error banner if any
-                        if let Some(err) = &self.error_message {
+                        // Error banner if any (with dismiss button)
+                        let mut dismiss_error = false;
+                        if let Some(err) = self.error_message.clone() {
                             Frame::new()
                                 .fill(Color32::from_rgb(0x1E, 0x0A, 0x0A))
                                 .stroke(Stroke::new(1.0_f32, theme::SPECTRAL_RED))
-                                .inner_margin(Margin::same(10))
+                                .inner_margin(Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.label(theme::mono(
-                                        format!("ERR // {err}"),
-                                        12.0,
-                                        theme::SPECTRAL_RED,
-                                    ));
+                                    ui.horizontal(|ui| {
+                                        ui.label(theme::mono(
+                                            format!("AVISO // {err}"),
+                                            12.0,
+                                            theme::SPECTRAL_RED,
+                                        ));
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if theme::danger_button(ui, "X").clicked() {
+                                                    dismiss_error = true;
+                                                }
+                                            },
+                                        );
+                                    });
                                 });
                             ui.add_space(10.0);
+                        }
+                        if dismiss_error {
+                            self.error_message = None;
                         }
 
                         // Collect live vs offline channels
@@ -3439,6 +3465,76 @@ impl KickApp {
 // ============================================================================
 // HELPERS
 // ============================================================================
+
+fn friendly_kick_error(err: &KickError, target: &str) -> String {
+    match err {
+        KickError::InvalidChannel(_) => {
+            "El nombre o link del canal no es válido. Revisalo e intentá de nuevo.".into()
+        }
+        KickError::Offline(slug) => {
+            format!("El canal '{slug}' no está en vivo en este momento.")
+        }
+        KickError::Http(e) => {
+            if let Some(status) = e.status() {
+                match status.as_u16() {
+                    404 => format!("No se encontró el canal '{target}' o no está en vivo."),
+                    403 | 429 => {
+                        "Kick bloqueó temporalmente la consulta. Probá de nuevo en unos segundos."
+                            .into()
+                    }
+                    500..=599 => {
+                        "Kick está teniendo problemas en sus servidores. Probá en un rato.".into()
+                    }
+                    code => format!("Error al conectar con Kick (código HTTP {code})."),
+                }
+            } else if e.is_timeout() {
+                "Se agotó el tiempo de espera al conectar con Kick. Revisá tu conexión.".into()
+            } else if e.is_connect() {
+                "No se pudo conectar con Kick. Revisá tu conexión a internet.".into()
+            } else {
+                "Error de red al consultar Kick. Probá de nuevo.".into()
+            }
+        }
+        KickError::CloudflareBlocked(_) => {
+            "Kick bloqueó la consulta temporalmente (Cloudflare). Probá de nuevo en unos segundos."
+                .into()
+        }
+        KickError::Parse(_) => {
+            format!("No se pudo leer la información del canal '{target}'.")
+        }
+    }
+}
+
+fn friendly_hls_error(err: &KickError, channel_name: &str) -> String {
+    match err {
+        KickError::Http(e) => {
+            if let Some(status) = e.status() {
+                match status.as_u16() {
+                    403 | 404 | 410 => {
+                        format!("El canal '{channel_name}' no está en vivo en este momento.")
+                    }
+                    code => format!(
+                        "No se pudo cargar el video de '{channel_name}' (error HTTP {code})."
+                    ),
+                }
+            } else if e.is_timeout() {
+                format!("Se agotó el tiempo de espera cargando el stream de '{channel_name}'.")
+            } else {
+                format!("Error de red al cargar el stream de '{channel_name}'.")
+            }
+        }
+        _ => friendly_kick_error(err, channel_name),
+    }
+}
+
+fn friendly_player_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("mpv") && (lower.contains("not found") || lower.contains("no encontrado")) {
+        "No se encontró el motor de video (mpv). Volvé a abrir la app.".into()
+    } else {
+        "No se pudo iniciar el reproductor de video. Probá de nuevo.".into()
+    }
+}
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
