@@ -51,7 +51,7 @@ impl EmoteSet {
             .filter(|e| q.is_empty() || e.name.to_ascii_lowercase().contains(&q))
             .cloned()
             .collect();
-        items.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        items.sort_by_key(|a| a.name.to_ascii_lowercase());
         let total = items.len();
         let start = page.saturating_mul(page_size).min(total);
         let end = (start + page_size).min(total);

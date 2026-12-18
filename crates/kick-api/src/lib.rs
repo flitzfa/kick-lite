@@ -236,7 +236,7 @@ impl KickClient {
             .await
             .map_err(|e| KickError::Parse(e.to_string()))?;
 
-        Ok(map_v2_channel(&slug, raw))
+        Ok(map_v2_channel(slug, raw))
     }
 
     async fn fetch_v2_via_curl(&self, slug: &str) -> Result<ChannelInfo, KickError> {

@@ -140,7 +140,7 @@ fn decode_static_webp(bytes: &[u8]) -> Option<ColorImage> {
         buf
     } else {
         let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
-        for c in buf.chunks_exact(3) {
+        for c in buf.as_chunks::<3>().0 {
             out.extend_from_slice(&[c[0], c[1], c[2], 255]);
         }
         out
@@ -181,12 +181,12 @@ fn decode_webp_frames(bytes: &[u8]) -> Option<DecodedEmote> {
             continue;
         }
 
-        let delay_ms = (raw_delay.max(20) * step as u32).clamp(30, 1000);
+        let delay_ms = raw_delay.max(20).saturating_mul(step as u32).clamp(30, 1000);
         let rgba = if has_alpha {
             frame_buf.clone()
         } else {
             let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
-            for chunk in frame_buf.chunks_exact(3) {
+            for chunk in frame_buf.as_chunks::<3>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
             out
@@ -209,8 +209,12 @@ fn decode_webp_frames(bytes: &[u8]) -> Option<DecodedEmote> {
 
 fn decode_gif_frames(bytes: &[u8]) -> Option<DecodedEmote> {
     let decoder = GifDecoder::new(Cursor::new(bytes)).ok()?;
-    let raw_frames: Vec<_> = decoder.into_frames().flatten().collect();
+    let raw_frames: Vec<_> = decoder.into_frames().take(240).flatten().collect();
     if raw_frames.len() <= 1 {
+        return None;
+    }
+    let (fw, fh) = raw_frames[0].buffer().dimensions();
+    if fw == 0 || fh == 0 || fw > 512 || fh > 512 {
         return None;
     }
 
@@ -223,8 +227,8 @@ fn decode_gif_frames(bytes: &[u8]) -> Option<DecodedEmote> {
             continue;
         }
         let (num, den) = frame.delay().numer_denom_ms();
-        let raw_delay = if den == 0 { 80 } else { num / den };
-        let delay_ms = (raw_delay.max(20) * step as u32).clamp(30, 1000);
+        let raw_delay = num.checked_div(den).unwrap_or(80);
+        let delay_ms = raw_delay.max(20).saturating_mul(step as u32).clamp(30, 1000);
         let rgba = frame.into_buffer();
         let (w, h) = rgba.dimensions();
         let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());

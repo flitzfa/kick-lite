@@ -37,7 +37,7 @@ impl LhlsProxy {
             .map_err(std::io::Error::other)?;
 
         let server_task = tokio::spawn(async move {
-            let mut active_conn: Option<JoinHandle<()>> = None;
+            let mut active_conn: Option<AbortOnDrop> = None;
             loop {
                 let (socket, _) = match listener.accept().await {
                     Ok(pair) => pair,
@@ -54,18 +54,14 @@ impl LhlsProxy {
                 };
 
                 // Cancel any previous streaming connection so only the latest mpv loadfile runs.
-                if let Some(prev) = active_conn.take() {
-                    prev.abort();
-                }
+                drop(active_conn.take());
 
                 let http_clone = http.clone();
-                active_conn = Some(tokio::spawn(async move {
+                active_conn = Some(AbortOnDrop(tokio::spawn(async move {
                     handle_client(socket, http_clone, variant_url).await;
-                }));
+                })));
             }
-            if let Some(prev) = active_conn.take() {
-                prev.abort();
-            }
+            drop(active_conn);
         });
 
         Ok(Self {
@@ -102,6 +98,14 @@ impl LhlsProxy {
     }
 }
 
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl Drop for LhlsProxy {
     fn drop(&mut self) {
         self.stop();
@@ -134,9 +138,9 @@ async fn handle_client(mut socket: TcpStream, http: reqwest::Client, initial_url
     let (seg_tx, mut seg_rx) = mpsc::channel::<String>(8);
 
     let poller_http = http.clone();
-    let poller = tokio::spawn(async move {
+    let _poller = AbortOnDrop(tokio::spawn(async move {
         poll_playlist_loop(poller_http, initial_url, seg_tx).await;
-    });
+    }));
 
     while let Some(seg_url) = seg_rx.recv().await {
         // Keep queue fresh: if multiple segments backed up while stalled, skip to latest 2.
@@ -162,13 +166,10 @@ async fn handle_client(mut socket: TcpStream, http: reqwest::Client, initial_url
 
         for next_url in pending {
             if !stream_segment(&http, &next_url, &mut socket).await {
-                poller.abort();
                 return;
             }
         }
     }
-
-    poller.abort();
 }
 
 /// Streams a single MPEG-TS segment chunk-by-chunk as bytes arrive from CloudFront / CDN.
@@ -239,18 +240,26 @@ async fn poll_playlist_loop(
         )
         .await
         {
-            Ok(Ok(resp)) if resp.status().is_success() => match resp.text().await {
-                Ok(txt) => {
-                    error_backoff_ms = 500;
-                    txt
+            Ok(Ok(resp)) if resp.status().is_success() => {
+                match tokio::time::timeout(Duration::from_secs(6), resp.text()).await {
+                    Ok(Ok(txt)) => {
+                        error_backoff_ms = 500;
+                        txt
+                    }
+                    Ok(Err(err)) => {
+                        debug!("LHLS playlist body error: {err}");
+                        tokio::time::sleep(Duration::from_millis(error_backoff_ms)).await;
+                        error_backoff_ms = (error_backoff_ms * 2).min(2500);
+                        continue;
+                    }
+                    Err(_) => {
+                        debug!("LHLS playlist body timed out");
+                        tokio::time::sleep(Duration::from_millis(error_backoff_ms)).await;
+                        error_backoff_ms = (error_backoff_ms * 2).min(2500);
+                        continue;
+                    }
                 }
-                Err(err) => {
-                    debug!("LHLS playlist body error: {err}");
-                    tokio::time::sleep(Duration::from_millis(error_backoff_ms)).await;
-                    error_backoff_ms = (error_backoff_ms * 2).min(2500);
-                    continue;
-                }
-            },
+            }
             Ok(Ok(resp)) => {
                 debug!("LHLS playlist HTTP {}", resp.status());
                 tokio::time::sleep(Duration::from_millis(error_backoff_ms)).await;
@@ -348,8 +357,7 @@ impl ParsedLivePlaylist {
     fn recommended_poll_ms(&self) -> u64 {
         let dur = self.target_duration_secs.unwrap_or(4.0);
         // Poll ~every 1.0s-1.5s for 4-6s target durations, faster for 2s segments.
-        let ms = ((dur * 250.0) as u64).clamp(700, 1500);
-        ms
+        ((dur * 250.0) as u64).clamp(700, 1500)
     }
 }
 

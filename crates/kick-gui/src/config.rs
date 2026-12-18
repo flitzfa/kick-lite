@@ -62,7 +62,12 @@ impl AppConfig {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(serialized) = toml::to_string_pretty(self) {
-            let _ = fs::write(path, serialized);
+            let tmp = path.with_extension("toml.tmp");
+            if fs::write(&tmp, &serialized).is_ok() && fs::rename(&tmp, &path).is_err() {
+                // Windows rename fails if destination already exists on older FS layers
+                let _ = fs::write(&path, &serialized);
+                let _ = fs::remove_file(&tmp);
+            }
         }
     }
 

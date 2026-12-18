@@ -70,7 +70,7 @@ mod win {
         }
 
         pub fn hwnd(&self) -> isize {
-            self.child_hwnd as isize
+            self.child_hwnd
         }
 
         pub fn set_bounds(&self, x: i32, y: i32, width: i32, height: i32) {

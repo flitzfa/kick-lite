@@ -26,7 +26,7 @@ pub fn draw_scope(ui: &mut Ui, rect: Rect, elapsed_s: f32, audio_active: bool) {
     let mut x = 16.0;
     let mut idx = 1usize;
     while x < w - 12.0 {
-        let len = if idx % 4 == 0 { 8.0 } else { 4.0 };
+        let len = if idx.is_multiple_of(4) { 8.0 } else { 4.0 };
         painter.line_segment(
             [Pos2::new(left + x, top), Pos2::new(left + x, top + len)],
             tick_stroke,
@@ -45,7 +45,7 @@ pub fn draw_scope(ui: &mut Ui, rect: Rect, elapsed_s: f32, audio_active: bool) {
     let mut y = 16.0;
     let mut idy = 1usize;
     while y < h - 12.0 {
-        let len = if idy % 4 == 0 { 8.0 } else { 4.0 };
+        let len = if idy.is_multiple_of(4) { 8.0 } else { 4.0 };
         painter.line_segment(
             [Pos2::new(left, top + y), Pos2::new(left + len, top + y)],
             tick_stroke,

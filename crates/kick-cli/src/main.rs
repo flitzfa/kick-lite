@@ -106,7 +106,9 @@ async fn cmd_info(client: &KickClient, channel: &str) -> Result<()> {
         println!("Chatroom ID: {chat_id}");
     }
 
-    if let Some(playback_url) = &info.playback_url {
+    if info.is_live
+        && let Some(playback_url) = &info.playback_url
+    {
         let qualities = client.fetch_qualities(playback_url).await?;
         println!("\nAvailable qualities:");
         for (idx, q) in qualities.iter().enumerate() {
@@ -114,12 +116,13 @@ async fn cmd_info(client: &KickClient, channel: &str) -> Result<()> {
             println!("  [{}] {:<8} ({} kbps)", idx + 1, q.label, kbps);
         }
     } else {
-        println!("\nNo active playback URL (channel may be offline).");
+        println!("\nChannel is currently offline.");
     }
 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cmd_play(
     client: &KickClient,
     channel: &str,
@@ -132,6 +135,9 @@ async fn cmd_play(
 ) -> Result<()> {
     println!("Resolving '{channel}'...");
     let info = client.resolve_channel(channel).await?;
+    if !info.is_live {
+        anyhow::bail!("channel '{}' is currently offline", info.slug);
+    }
     let playback_url = info
         .playback_url
         .as_deref()

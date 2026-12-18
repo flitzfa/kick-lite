@@ -122,12 +122,12 @@ enum AppEvent {
     StreamLoaded(Result<(ActiveStream, EmoteSet), String>),
     PlaybackStopped,
     MetadataRefreshed(ChannelInfo),
-    PreviewLoaded(String, ChannelInfo, Option<ColorImage>),
+    PreviewLoaded(String, Option<(ChannelInfo, Option<ColorImage>)>),
     EmoteFetched(String, Option<DecodedEmote>),
     OAuthFinished(Result<OAuthTokens, String>),
     ChatMessageSent(Result<Option<OAuthTokens>, String>, String),
     FollowedImported(Result<Vec<String>, String>),
-    PlayerExited,
+    PlayerExited(Option<u32>),
 }
 
 struct KickApp {
@@ -178,6 +178,7 @@ struct KickApp {
     emote_cache: HashMap<String, UploadedEmote>,
     emote_order: VecDeque<String>,
     emote_inflight: HashSet<String>,
+    emote_failed: HashMap<String, Instant>,
     has_animated_emotes: bool,
     anim_start: Instant,
 
@@ -204,7 +205,7 @@ struct KickApp {
 
     // Live channel previews (favorites + history thumbnails)
     channel_previews: HashMap<String, ChannelPreview>,
-    previews_loading: bool,
+    previews_inflight: usize,
 
     // One-time followed channels import (never persisted to disk)
     import_token_input: String,
@@ -296,6 +297,7 @@ impl KickApp {
             emote_cache: HashMap::new(),
             emote_order: VecDeque::with_capacity(MAX_CACHED_EMOTES),
             emote_inflight: HashSet::new(),
+            emote_failed: HashMap::new(),
             has_animated_emotes: false,
             anim_start: now,
             auth_in_progress: false,
@@ -314,7 +316,7 @@ impl KickApp {
             emote_ac_idx: 0,
             emote_ac_last_token: String::new(),
             channel_previews: HashMap::new(),
-            previews_loading: false,
+            previews_inflight: 0,
             import_token_input: String::new(),
             import_bulk_input: String::new(),
             import_in_progress: false,
@@ -388,6 +390,11 @@ impl KickApp {
         if self.emote_cache.contains_key(key) || self.emote_inflight.contains(key) {
             return;
         }
+        if let Some(&failed_at) = self.emote_failed.get(key)
+            && failed_at.elapsed() < Duration::from_secs(300)
+        {
+            return;
+        }
         self.emote_inflight.insert(key.to_string());
         let key_owned = key.to_string();
         let url_owned = url.to_string();
@@ -411,16 +418,15 @@ impl KickApp {
                     }
                     _ => None,
                 };
-                if let Some(raw) = bytes {
-                    if let Some(em) =
+                if let Some(raw) = bytes
+                    && let Some(em) =
                         tokio::task::spawn_blocking(move || decode_emote(raw, animated))
                             .await
                             .ok()
                             .flatten()
-                    {
-                        decoded = Some(em);
-                        break;
-                    }
+                {
+                    decoded = Some(em);
+                    break;
                 }
             }
             let _ = tx.send(AppEvent::EmoteFetched(key_owned, decoded));
@@ -497,6 +503,8 @@ impl KickApp {
         self.channel_input = target.clone();
         self.loading = true;
         self.loading_target = Some(target.clone());
+        self.active = None;
+        self.ram_monitor.set_player_pid(None);
         self.error_message = None;
         self.status_message = Some(format!("Cargando '{target}' y 7TV..."));
         self.sidebar_tab = SidebarTab::Chat;
@@ -777,10 +785,10 @@ impl KickApp {
     fn trigger_refresh_previews(&mut self, ctx: &egui::Context) {
         let tracked = self.config.tracked_channels();
         if tracked.is_empty() {
-            self.previews_loading = false;
+            self.previews_inflight = 0;
             return;
         }
-        self.previews_loading = true;
+        self.previews_inflight = self.previews_inflight.saturating_add(tracked.len());
         self.last_previews_tick = Instant::now();
 
         for slug in tracked {
@@ -790,7 +798,7 @@ impl KickApp {
             let ctx_clone = ctx.clone();
 
             self.rt.spawn(async move {
-                if let Ok(info) = client.resolve_channel(&slug).await {
+                let payload = if let Ok(info) = client.resolve_channel(&slug).await {
                     let thumb = if info.is_live
                         && let Some(url) = info.thumbnail_url.clone()
                     {
@@ -807,9 +815,12 @@ impl KickApp {
                     } else {
                         None
                     };
-                    let _ = tx.send(AppEvent::PreviewLoaded(slug, info, thumb));
-                    ctx_clone.request_repaint();
-                }
+                    Some((info, thumb))
+                } else {
+                    None
+                };
+                let _ = tx.send(AppEvent::PreviewLoaded(slug, payload));
+                ctx_clone.request_repaint();
             });
         }
     }
@@ -852,26 +863,7 @@ impl KickApp {
     }
 
     fn current_chat_token(&self) -> Option<(usize, &str)> {
-        if self.chat_input.is_empty()
-            || self
-                .chat_input
-                .chars()
-                .last()
-                .is_some_and(|c| c.is_whitespace())
-        {
-            return None;
-        }
-        let start = self
-            .chat_input
-            .rfind(|c: char| c.is_whitespace())
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let token = &self.chat_input[start..];
-        if token.is_empty() {
-            None
-        } else {
-            Some((start, token))
-        }
+        last_whitespace_token(&self.chat_input)
     }
 
     fn apply_emote_completion(&mut self, ctx: &egui::Context, emote: &EmoteInfo) {
@@ -1070,18 +1062,25 @@ impl KickApp {
                     self.ram_monitor.set_player_pid(None);
                     self.ram_snapshot = self.ram_monitor.sample();
                 }
-                AppEvent::PlayerExited => {
-                    self.active = None;
-                    self.paused = false;
-                    self.muted = false;
-                    self.set_video_visible(false);
-                    if self.fullscreen {
-                        self.fullscreen = false;
-                        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                AppEvent::PlayerExited(exited_pid) => {
+                    // Ignore stale watchdog events from an old player after switching channels
+                    let matches_active = self
+                        .active
+                        .as_ref()
+                        .is_some_and(|a| a.pid == exited_pid);
+                    if !self.loading && matches_active {
+                        self.active = None;
+                        self.paused = false;
+                        self.muted = false;
+                        self.set_video_visible(false);
+                        if self.fullscreen {
+                            self.fullscreen = false;
+                            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                        }
+                        self.reset_chat_state();
+                        self.ram_monitor.set_player_pid(None);
+                        self.status_message = Some("El reproductor se cerró.".into());
                     }
-                    self.reset_chat_state();
-                    self.ram_monitor.set_player_pid(None);
-                    self.status_message = Some("El reproductor se cerró.".into());
                 }
                 AppEvent::MetadataRefreshed(info) => {
                     if let Some(active) = &mut self.active
@@ -1096,17 +1095,20 @@ impl KickApp {
                         }
                     }
                 }
-                AppEvent::PreviewLoaded(slug, info, img) => {
-                    self.previews_loading = false;
-                    let thumbnail = img.map(|ci| {
-                        ctx.load_texture(format!("prev_{slug}"), ci, TextureOptions::LINEAR)
-                    });
-                    self.channel_previews
-                        .insert(slug, ChannelPreview { info, thumbnail });
+                AppEvent::PreviewLoaded(slug, payload) => {
+                    self.previews_inflight = self.previews_inflight.saturating_sub(1);
+                    if let Some((info, img)) = payload {
+                        let thumbnail = img.map(|ci| {
+                            ctx.load_texture(format!("prev_{slug}"), ci, TextureOptions::LINEAR)
+                        });
+                        self.channel_previews
+                            .insert(slug, ChannelPreview { info, thumbnail });
+                    }
                 }
                 AppEvent::EmoteFetched(key, maybe_decoded) => {
                     self.emote_inflight.remove(&key);
                     if let Some(decoded) = maybe_decoded {
+                        self.emote_failed.remove(&key);
                         let uploaded = UploadedEmote::upload(ctx, &key, decoded);
                         if uploaded.is_animated() {
                             self.has_animated_emotes = true;
@@ -1118,6 +1120,11 @@ impl KickApp {
                         }
                         self.emote_order.push_back(key.clone());
                         self.emote_cache.insert(key, uploaded);
+                    } else {
+                        if self.emote_failed.len() >= 256 {
+                            self.emote_failed.clear();
+                        }
+                        self.emote_failed.insert(key, Instant::now());
                     }
                 }
                 AppEvent::OAuthFinished(res) => {
@@ -1209,19 +1216,22 @@ impl KickApp {
         if now.duration_since(self.last_ram_tick) >= Duration::from_millis(2500) {
             self.last_ram_tick = now;
             self.ram_snapshot = self.ram_monitor.sample();
-            if self.active.is_some() {
+            if !self.loading
+                && let Some(active) = &self.active
+            {
+                let expected_pid = active.pid;
                 let handle = Arc::clone(&self.player_handle);
                 let tx = self.event_tx.clone();
                 let ctx_clone = ctx.clone();
                 self.rt.spawn(async move {
                     let mut guard = handle.lock().await;
                     let dead = match guard.as_mut() {
-                        Some(mpv) => !mpv.is_running(),
+                        Some(mpv) => mpv.pid() == expected_pid && !mpv.is_running(),
                         None => true,
                     };
                     if dead {
                         *guard = None;
-                        let _ = tx.send(AppEvent::PlayerExited);
+                        let _ = tx.send(AppEvent::PlayerExited(expected_pid));
                         ctx_clone.request_repaint();
                     }
                 });
@@ -1397,13 +1407,13 @@ impl KickApp {
                 self.launch_channel(ctx, target);
             }
 
-            if !narrow && theme::hud_button(ui, "+ FAV", false).clicked() {
-                if let Ok(slug) = normalize_slug(&self.channel_input)
-                    && !slug.is_empty()
-                    && self.config.add_favorite(&slug)
-                {
-                    self.trigger_refresh_previews(ctx);
-                }
+            if !narrow
+                && theme::hud_button(ui, "+ FAV", false).clicked()
+                && let Ok(slug) = normalize_slug(&self.channel_input)
+                && !slug.is_empty()
+                && self.config.add_favorite(&slug)
+            {
+                self.trigger_refresh_previews(ctx);
             }
 
             // Right-aligned telemetry + sidebar toggle
@@ -1751,7 +1761,7 @@ impl KickApp {
                                 theme::TEXT_PRIMARY,
                             ));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let label = if self.previews_loading {
+                                let label = if self.previews_inflight > 0 {
                                     "ACTUALIZANDO..."
                                 } else {
                                     "ACTUALIZAR"
@@ -1770,7 +1780,7 @@ impl KickApp {
                                 ui.label(theme::mono(
                                     if tracked.is_empty() {
                                         "Agregá canales a FAVS o buscá uno arriba para ver previews en vivo acá."
-                                    } else if self.previews_loading {
+                                    } else if self.previews_inflight > 0 {
                                         "Consultando canales en vivo..."
                                     } else {
                                         "Ninguno de tus canales favoritos está en vivo ahora."
@@ -1789,10 +1799,10 @@ impl KickApp {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = gap;
                                     for slug in row_slugs {
-                                        if let Some(prev) = self.channel_previews.get(slug) {
-                                            if self.ui_live_card(ui, card_w, prev) {
-                                                launch_target = Some(slug.clone());
-                                            }
+                                        if let Some(prev) = self.channel_previews.get(slug)
+                                            && self.ui_live_card(ui, card_w, prev)
+                                        {
+                                            launch_target = Some(slug.clone());
                                         }
                                     }
                                 });
@@ -2083,17 +2093,12 @@ impl KickApp {
                     theme::TEXT_SECONDARY,
                 ));
 
-                if self.video_zoom.abs() > 0.01 {
-                    if theme::hud_button(
-                        ui,
-                        &format!("ZOOM {:+.1}", self.video_zoom),
-                        true,
-                    )
-                    .on_hover_text("Click o Ctrl+0 para resetear zoom")
-                    .clicked()
-                    {
-                        self.set_video_zoom(0.0);
-                    }
+                if self.video_zoom.abs() > 0.01
+                    && theme::hud_button(ui, &format!("ZOOM {:+.1}", self.video_zoom), true)
+                        .on_hover_text("Click o Ctrl+0 para resetear zoom")
+                        .clicked()
+                {
+                    self.set_video_zoom(0.0);
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2338,9 +2343,11 @@ impl KickApp {
                         self.emote_ac_last_token.clear();
                     }
 
-                    // Consume Tab / ArrowUp / ArrowDown / Enter / Escape BEFORE TextEdit sees them.
-                    // Note: `lock_focus(true)` on TextEdit keeps focus on Tab & Arrows!
-                    if composer_focused || self.emote_ac_open {
+                    // Consume Tab / ArrowUp / ArrowDown / Enter / Escape ONLY when composer is focused
+                    // (TextEdit uses `.lock_focus(true)` so Tab/Arrows keep focus inside composer).
+                    if !composer_focused {
+                        self.emote_ac_open = false;
+                    } else {
                         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab)) {
                             if self.emote_ac_open && !ac_suggestions.is_empty() {
                                 let chosen = ac_suggestions[self.emote_ac_idx].clone();
@@ -2813,7 +2820,7 @@ impl KickApp {
         ui.horizontal(|ui| {
             ui.label(theme::mono_bold("FAVORITOS", 12.0, theme::SPECTRAL_CYAN));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let lbl = if self.previews_loading { "..." } else { "REFRESH" };
+                let lbl = if self.previews_inflight > 0 { "..." } else { "REFRESH" };
                 if theme::hud_button(ui, lbl, false).clicked() {
                     self.trigger_refresh_previews(ctx);
                 }
@@ -3536,6 +3543,24 @@ fn friendly_player_error(raw: &str) -> String {
     }
 }
 
+fn last_whitespace_token(input: &str) -> Option<(usize, &str)> {
+    if input.is_empty() || input.chars().last().is_some_and(|c| c.is_whitespace()) {
+        return None;
+    }
+    let start = input
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    let token = &input[start..];
+    if token.is_empty() {
+        None
+    } else {
+        Some((start, token))
+    }
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
@@ -3624,5 +3649,49 @@ async fn fetch_bytes_with_curl_fallback(http: &reqwest::Client, url: &str) -> Op
         Some(output.stdout)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn friendly_errors_are_clear_spanish_without_raw_urls() {
+        let offline = friendly_kick_error(&KickError::Offline("prodkax".into()), "prodkax");
+        assert!(offline.contains("no está en vivo"));
+        assert!(!offline.contains("http"));
+
+        let invalid = friendly_kick_error(&KickError::InvalidChannel("???".into()), "???");
+        assert!(invalid.contains("no es válido"));
+
+        let cf = friendly_kick_error(&KickError::CloudflareBlocked("403".into()), "x");
+        assert!(cf.contains("Cloudflare"));
+    }
+
+    #[test]
+    fn truncates_unicode_safely() {
+        assert_eq!(truncate_chars("hola", 10), "hola");
+        assert_eq!(truncate_chars("café🔥stream", 5), "café🔥...");
+    }
+
+    #[test]
+    fn parse_hex_color_handles_multibyte_utf8_without_panic() {
+        assert_eq!(theme::parse_hex_color(Some("你好")), theme::SPECTRAL_CYAN);
+        assert_eq!(theme::parse_hex_color(Some("ééé")), theme::SPECTRAL_CYAN);
+        assert_eq!(
+            theme::parse_hex_color(Some("#00CCF0")),
+            Color32::from_rgb(0x00, 0xCC, 0xF0)
+        );
+    }
+
+    #[test]
+    fn last_whitespace_token_handles_multibyte_unicode_spaces() {
+        // Non-breaking space (2 bytes) + ideographic space (3 bytes)
+        let s = "hola\u{00A0}pepe";
+        assert_eq!(last_whitespace_token(s), Some((6, "pepe")));
+        let s2 = "hola\u{3000}:cat";
+        assert_eq!(last_whitespace_token(s2), Some((7, ":cat")));
+        assert_eq!(last_whitespace_token("hola\u{00A0}"), None);
     }
 }
