@@ -416,8 +416,10 @@ impl KickApp {
             let mut candidates = vec![url_owned.clone()];
             if let Some(stem) = url_owned.strip_suffix(".webp") {
                 candidates.push(format!("{stem}.gif"));
+                candidates.push(format!("{stem}.png"));
             } else if let Some(stem) = url_owned.strip_suffix(".gif") {
                 candidates.push(format!("{stem}.webp"));
+                candidates.push(format!("{stem}.png"));
             }
 
             let mut decoded = None;
@@ -1094,6 +1096,7 @@ impl KickApp {
                             self.ram_snapshot = self.ram_monitor.sample();
                             self.config.record_recent(&stream.info.slug);
                             self.emote_set = emote_set;
+                            self.emote_failed.clear();
                             self.emote_picker_open = false;
                             self.chat_messages.clear();
                             self.chat_reconciler.clear();
@@ -2662,6 +2665,7 @@ impl KickApp {
                     );
                 } else {
                     let msg_w = (feed_rect.width() - 12.0).max(160.0);
+                    let mut missing_emotes: Vec<(String, String, bool)> = Vec::new();
                     ScrollArea::vertical()
                         .id_salt("chat_feed_scroll")
                         .hscroll(false)
@@ -2702,7 +2706,12 @@ impl KickApp {
                                                             );
                                                         }
                                                     }
-                                                    ChatSegment::Emote { key, name, .. } => {
+                                                    ChatSegment::Emote {
+                                                        key,
+                                                        name,
+                                                        url,
+                                                        animated,
+                                                    } => {
                                                         if let Some(uploaded) =
                                                             self.emote_cache.get(key)
                                                         {
@@ -2720,6 +2729,11 @@ impl KickApp {
                                                             )))
                                                             .on_hover_text(name);
                                                         } else {
+                                                            missing_emotes.push((
+                                                                key.clone(),
+                                                                url.clone(),
+                                                                *animated,
+                                                            ));
                                                             ui.label(theme::mono(
                                                                 format!(":{name}:"),
                                                                 11.0,
@@ -2740,6 +2754,9 @@ impl KickApp {
                                     });
                             }
                         });
+                    for (k, u, a) in missing_emotes {
+                        self.spawn_emote_fetch(ctx, &k, &u, a);
+                    }
                 }
             });
     }

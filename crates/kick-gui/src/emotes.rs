@@ -6,6 +6,7 @@ use image::codecs::gif::GifDecoder;
 use image_webp::WebPDecoder;
 
 const MAX_ANIM_FRAMES: usize = 36;
+const MAX_EMOTE_DIM: u32 = 1024;
 
 /// Decoded emote frames ready to be uploaded to OpenGL textures on the UI thread.
 pub enum DecodedEmote {
@@ -129,7 +130,7 @@ pub fn decode_emote(bytes: Vec<u8>, animated_hint: bool) -> Option<DecodedEmote>
 fn decode_static_webp(bytes: &[u8]) -> Option<ColorImage> {
     let mut decoder = WebPDecoder::new(Cursor::new(bytes)).ok()?;
     let (w, h) = decoder.dimensions();
-    if w == 0 || h == 0 || w > 512 || h > 512 {
+    if w == 0 || h == 0 || w > MAX_EMOTE_DIM || h > MAX_EMOTE_DIM {
         return None;
     }
     let has_alpha = decoder.has_alpha();
@@ -159,7 +160,7 @@ fn decode_webp_frames(bytes: &[u8]) -> Option<DecodedEmote> {
 
     let (w, h) = decoder.dimensions();
     let num_frames = decoder.num_frames() as usize;
-    if num_frames <= 1 || w == 0 || h == 0 || w > 512 || h > 512 {
+    if num_frames <= 1 || w == 0 || h == 0 || w > MAX_EMOTE_DIM || h > MAX_EMOTE_DIM {
         return None;
     }
 
@@ -214,7 +215,7 @@ fn decode_gif_frames(bytes: &[u8]) -> Option<DecodedEmote> {
         return None;
     }
     let (fw, fh) = raw_frames[0].buffer().dimensions();
-    if fw == 0 || fh == 0 || fw > 512 || fh > 512 {
+    if fw == 0 || fh == 0 || fw > MAX_EMOTE_DIM || fh > MAX_EMOTE_DIM {
         return None;
     }
 

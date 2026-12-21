@@ -121,7 +121,7 @@ impl EmoteSet {
     }
 
     /// Expands clean `:EmoteName:` shortcodes into Kick's wire format `[emote:ID:EmoteName]`
-    /// right before sending a message to Kick's official chat API.
+    /// right before sending a message to Kick's official chat API (even with surrounding punctuation).
     pub fn expand_for_kick_send(&self, input: &str) -> String {
         let mut out = String::with_capacity(input.len() + 16);
         for (idx, token) in input.split_whitespace().enumerate() {
@@ -133,49 +133,63 @@ impl EmoteSet {
             {
                 out.push_str(&format!("[emote:{id}:{}]", emote.name));
             } else {
-                out.push_str(token);
+                let (pre, core, suf) = split_surrounding_punct(token);
+                if !core.is_empty()
+                    && let Some(emote) = self.get_kick_shortcode(core)
+                    && let Some(id) = emote.key.strip_prefix("kick:")
+                {
+                    out.push_str(pre);
+                    out.push_str(&format!("[emote:{id}:{}]", emote.name));
+                    out.push_str(suf);
+                } else {
+                    out.push_str(token);
+                }
             }
         }
         out
     }
 
-    /// Fetches 7TV global + channel emotes and native Kick channel + global emotes.
+    /// Fetches 7TV global + channel emotes and native Kick channel + global emotes in parallel.
     pub async fn fetch_for_channel(slug: &str, kick_user_id: Option<u64>) -> Self {
-        let mut set = Self::fetch_for_kick_user(kick_user_id).await;
-        set.kick_native = fetch_kick_native_emotes(slug).await;
+        let (mut set, kick_native) = tokio::join!(
+            Self::fetch_for_kick_user(kick_user_id),
+            fetch_kick_native_emotes(slug),
+        );
+        set.kick_native = kick_native;
         set
     }
 
-    /// Fetches 7TV global emotes and (if available) Kick channel emotes.
+    /// Fetches 7TV global emotes and (if available) Kick channel emotes in parallel with 1 retry.
     pub async fn fetch_for_kick_user(kick_user_id: Option<u64>) -> Self {
         let Ok(http) = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .build()
         else {
             return Self::default();
         };
 
+        let global_fut = fetch_7tv_json::<SevenTvEmoteSet>(&http, "https://7tv.io/v3/emote-sets/global");
+        let channel_fut = async {
+            if let Some(uid) = kick_user_id {
+                let url = format!("https://7tv.io/v3/users/kick/{uid}");
+                fetch_7tv_json::<SevenTvUserResponse>(&http, &url).await
+            } else {
+                None
+            }
+        };
+
+        let (global_res, channel_res) = tokio::join!(global_fut, channel_fut);
         let mut set = Self::default();
 
-        // 1. Global 7TV emotes
-        if let Ok(resp) = http
-            .get("https://7tv.io/v3/emote-sets/global")
-            .send()
-            .await
-            && let Ok(parsed) = resp.json::<SevenTvEmoteSet>().await
-        {
+        if let Some(parsed) = global_res {
             set.extend_from_7tv(parsed.emotes.unwrap_or_default());
         }
-
-        // 2. Channel 7TV emotes for Kick user
-        if let Some(uid) = kick_user_id {
-            let url = format!("https://7tv.io/v3/users/kick/{uid}");
-            if let Ok(resp) = http.get(&url).send().await
-                && let Ok(parsed) = resp.json::<SevenTvUserResponse>().await
-                && let Some(es) = parsed.emote_set
-            {
-                set.extend_from_7tv(es.emotes.unwrap_or_default());
-            }
+        if let Some(parsed) = channel_res
+            && let Some(es) = parsed.emote_set
+        {
+            set.extend_from_7tv(es.emotes.unwrap_or_default());
         }
 
         debug!("Loaded {} 7TV emotes", set.len());
@@ -298,6 +312,7 @@ fn push_text_and_7tv(
     text_buf: &mut String,
 ) {
     for token in chunk.split_whitespace() {
+        // 1. Exact token match first (preserves emotes whose names contain punctuation like `:)`)
         if let Some(emote) = emotes.get(token).or_else(|| emotes.get_kick_shortcode(token)) {
             flush_text(segments, text_buf);
             segments.push(ChatSegment::Emote {
@@ -309,11 +324,79 @@ fn push_text_and_7tv(
             continue;
         }
 
+        // 2. Strip surrounding punctuation (e.g. `KEKW!`, `(xdd)`, `catJAM,`, `:KEKW:?`)
+        let (pre, core, suf) = split_surrounding_punct(token);
+        if (!pre.is_empty() || !suf.is_empty())
+            && !core.is_empty()
+            && let Some(emote) = emotes.get(core).or_else(|| emotes.get_kick_shortcode(core))
+        {
+            if !pre.is_empty() {
+                if !text_buf.is_empty() {
+                    text_buf.push(' ');
+                }
+                text_buf.push_str(pre);
+            }
+            flush_text(segments, text_buf);
+            segments.push(ChatSegment::Emote {
+                key: emote.key.clone(),
+                name: emote.name.clone(),
+                url: emote.url.clone(),
+                animated: emote.animated,
+            });
+            if !suf.is_empty() {
+                text_buf.push_str(suf);
+            }
+            continue;
+        }
+
         if !text_buf.is_empty() {
             text_buf.push(' ');
         }
         text_buf.push_str(token);
     }
+}
+
+fn is_wrapper_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '.' | ',' | '!' | '?' | ';' | '(' | ')' | '[' | ']' | '"' | '\'' | '¡' | '¿'
+    )
+}
+
+fn split_surrounding_punct(token: &str) -> (&str, &str, &str) {
+    let start = token
+        .char_indices()
+        .find(|(_, c)| !is_wrapper_punct(*c))
+        .map(|(i, _)| i)
+        .unwrap_or(token.len());
+    let end = token
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !is_wrapper_punct(*c))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(start);
+    if end <= start {
+        return (token, "", "");
+    }
+    (&token[..start], &token[start..end], &token[end..])
+}
+
+async fn fetch_7tv_json<T: serde::de::DeserializeOwned>(
+    http: &reqwest::Client,
+    url: &str,
+) -> Option<T> {
+    for attempt in 0..2 {
+        if let Ok(resp) = http.get(url).send().await
+            && resp.status().is_success()
+            && let Ok(parsed) = resp.json::<T>().await
+        {
+            return Some(parsed);
+        }
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+        }
+    }
+    None
 }
 
 /// Strips invisible 7TV/Kick spam-bypass characters (e.g. U+E0000 tag block, U+034F)
@@ -394,7 +477,7 @@ async fn fetch_kick_native_emotes(slug: &str) -> Vec<EmoteInfo> {
     let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
     let mut cmd = tokio::process::Command::new(curl_bin);
     cmd.args([
-        "-sS",
+        "-sSL",
         "--max-time",
         "8",
         "-H",
@@ -541,5 +624,56 @@ mod tests {
         let res = set.suggest_emotes(":cat", 5);
         let names: Vec<&str> = res.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["cat", "catJAM", "catDance", "SuperCat"]);
+    }
+
+    #[test]
+    fn e1_detects_7tv_and_kick_emotes_with_surrounding_punctuation() {
+        let mut set = EmoteSet::default();
+        set.by_name.insert(
+            "KEKW".into(),
+            EmoteInfo {
+                key: "7tv:k1".into(),
+                name: "KEKW".into(),
+                insert_text: "KEKW".into(),
+                url: "https://cdn.7tv.app/emote/k1/1x.webp".into(),
+                animated: false,
+                is_kick_native: false,
+            },
+        );
+        set.by_name.insert(
+            ":)".into(),
+            EmoteInfo {
+                key: "7tv:smile".into(),
+                name: ":)".into(),
+                insert_text: ":)".into(),
+                url: "https://cdn.7tv.app/emote/smile/1x.webp".into(),
+                animated: false,
+                is_kick_native: false,
+            },
+        );
+        set.kick_native.push(EmoteInfo {
+            key: "kick:42".into(),
+            name: "catDance".into(),
+            insert_text: ":catDance:".into(),
+            url: "https://files.kick.com/emotes/42/fullsize".into(),
+            animated: true,
+            is_kick_native: true,
+        });
+
+        let segs = parse_message_segments("hola (KEKW)! :) :catDance:?", &set);
+        let emote_names: Vec<&str> = segs
+            .iter()
+            .filter_map(|s| match s {
+                ChatSegment::Emote { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(emote_names, vec!["KEKW", ":)", "catDance"]);
+
+        // Contract E5: Kick shortcode expansion preserves surrounding punctuation
+        assert_eq!(
+            set.expand_for_kick_send("gg :catDance:!"),
+            "gg [emote:42:catDance]!"
+        );
     }
 }
