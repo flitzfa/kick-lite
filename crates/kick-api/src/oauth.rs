@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -88,12 +89,15 @@ pub async fn run_oauth_login(
 }
 
 /// Refreshes an expired Kick OAuth access token.
-pub async fn refresh_access_token(
+/// If `existing_username` is already known, skips the extra `/public/v1/users` round-trip
+/// so chat sending stays fast on the hot path.
+pub async fn refresh_access_token_fast(
     client_id: &str,
     client_secret: &str,
     refresh_token: &str,
+    existing_username: Option<String>,
 ) -> Result<OAuthTokens, OAuthError> {
-    let http = build_http()?;
+    let http = shared_http()?;
     let resp = http
         .post(TOKEN_URL)
         .form(&[
@@ -116,24 +120,36 @@ pub async fn refresh_access_token(
         access_token: raw.access_token,
         refresh_token: raw.refresh_token.or_else(|| Some(refresh_token.to_string())),
         expires_at_unix: now_unix().saturating_add(raw.expires_in.unwrap_or(3600)),
-        username: None,
+        username: existing_username,
     };
-    tokens.username = fetch_current_username(&tokens.access_token).await;
+    if tokens.username.is_none() {
+        tokens.username = fetch_current_username(&tokens.access_token).await;
+    }
     Ok(tokens)
 }
 
+/// Refreshes an expired Kick OAuth access token.
+pub async fn refresh_access_token(
+    client_id: &str,
+    client_secret: &str,
+    refresh_token: &str,
+) -> Result<OAuthTokens, OAuthError> {
+    refresh_access_token_fast(client_id, client_secret, refresh_token, None).await
+}
+
 /// Sends a chat message to a Kick channel using the official Public API v1.
+/// Returns Kick's `message_id` when present so the caller can reconcile optimistic echoes.
 pub async fn send_chat_message(
     access_token: &str,
     broadcaster_user_id: u64,
     content: &str,
-) -> Result<(), OAuthError> {
+) -> Result<Option<String>, OAuthError> {
     let trimmed = content.trim();
     if trimmed.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
 
-    let http = build_http()?;
+    let http = shared_http()?;
     let body = serde_json::json!({
         "type": "user",
         "content": trimmed,
@@ -157,7 +173,17 @@ pub async fn send_chat_message(
         return Err(OAuthError::ApiRejected { status, body: text });
     }
 
-    Ok(())
+    let text = resp.text().await.unwrap_or_default();
+    Ok(extract_sent_message_id(&text))
+}
+
+fn extract_sent_message_id(body: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(body).ok()?;
+    val.get("data")
+        .and_then(|d| d.get("message_id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
 }
 
 async fn exchange_code(
@@ -166,7 +192,7 @@ async fn exchange_code(
     code: &str,
     code_verifier: &str,
 ) -> Result<OAuthTokens, OAuthError> {
-    let http = build_http()?;
+    let http = shared_http()?;
     let resp = http
         .post(TOKEN_URL)
         .form(&[
@@ -196,7 +222,7 @@ async fn exchange_code(
 }
 
 async fn fetch_current_username(access_token: &str) -> Option<String> {
-    let http = build_http().ok()?;
+    let http = shared_http().ok()?;
     let resp = http
         .get(USERS_URL)
         .bearer_auth(access_token)
@@ -310,9 +336,11 @@ h1{{margin:0 0 10px;font-size:20px;color:#53fc18}}p{{margin:0;color:#b8c2cc;font
 fn open_in_browser(url: &str) -> Result<(), OAuthError> {
     #[cfg(windows)]
     {
-        std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", url])
-            .spawn()
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("rundll32");
+        cmd.args(["url.dll,FileProtocolHandler", url]);
+        cmd.creation_flags(0x0800_0000);
+        cmd.spawn()
             .map_err(|e| OAuthError::BrowserFailed(e.to_string()))?;
         Ok(())
     }
@@ -334,10 +362,18 @@ fn open_in_browser(url: &str) -> Result<(), OAuthError> {
     }
 }
 
-fn build_http() -> Result<reqwest::Client, OAuthError> {
-    Ok(reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()?)
+fn shared_http() -> Result<&'static reqwest::Client, OAuthError> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let built = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .pool_max_idle_per_host(4)
+        .tcp_nodelay(true)
+        .build()?;
+    Ok(CLIENT.get_or_init(|| built))
 }
 
 fn generate_pkce() -> (String, String) {
@@ -377,5 +413,20 @@ mod tests {
         assert!(verifier.len() >= 43);
         let expected = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         assert_eq!(challenge, expected);
+    }
+
+    #[test]
+    fn extracts_message_id_from_kick_chat_response() {
+        let body = r#"{"data":{"is_sent":true,"message_id":"msg-abc-123"},"message":"ok"}"#;
+        assert_eq!(extract_sent_message_id(body).as_deref(), Some("msg-abc-123"));
+        assert_eq!(extract_sent_message_id(r#"{"data":{}}"#), None);
+        assert_eq!(extract_sent_message_id("not json"), None);
+    }
+
+    #[test]
+    fn shared_http_client_is_singleton_pooled() {
+        let a = shared_http().unwrap() as *const reqwest::Client;
+        let b = shared_http().unwrap() as *const reqwest::Client;
+        assert_eq!(a, b);
     }
 }

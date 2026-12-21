@@ -1,5 +1,7 @@
+pub mod feed;
 pub mod seventv;
 
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -11,10 +13,16 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{debug, warn};
 
+pub use feed::{ChatFeedReconciler, DeliveryState, ReconcileAction};
 pub use seventv::{ChatSegment, EmoteInfo, EmoteSet, parse_message_segments};
 
 const FALLBACK_PUSHER_KEY: &str = "34bf7a0ff419a2a775b9";
 const FALLBACK_PUSHER_CLUSTER: &str = "us2";
+
+/// Contract C2: Detect silent/half-open WebSocket drops within <= 18 seconds
+/// (12s idle before sending `pusher:ping` + 6s pong timeout, down from 40s).
+pub const KEEPALIVE_IDLE_SECS: u64 = 12;
+pub const KEEPALIVE_PONG_TIMEOUT_SECS: u64 = 6;
 
 #[derive(Debug, Clone)]
 pub struct ChatMessage {
@@ -32,30 +40,55 @@ pub enum ChatEvent {
 }
 
 /// Spawns a lightweight, auto-reconnecting background WebSocket task subscribed to a Kick chatroom.
-/// Automatically negotiates the current Pusher app_key & cluster, sends client keepalive pings to
-/// detect silent/half-open TCP drops, and reconnects with exponential backoff until the receiver is dropped.
 pub fn spawn_chat_listener(
     channel_id: Option<u64>,
     chatroom_id: u64,
     tx: mpsc::UnboundedSender<ChatEvent>,
 ) -> JoinHandle<()> {
+    spawn_chat_listener_with_wakeup(channel_id, chatroom_id, tx, Arc::new(|| {}))
+}
+
+/// Same as `spawn_chat_listener`, but invokes `on_event` (e.g., `ctx.request_repaint()`) on every
+/// emitted `ChatEvent` so the UI renders incoming messages in < 1 ms instead of waiting for a timer.
+pub fn spawn_chat_listener_with_wakeup(
+    channel_id: Option<u64>,
+    chatroom_id: u64,
+    tx: mpsc::UnboundedSender<ChatEvent>,
+    on_event: Arc<dyn Fn() + Send + Sync>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut backoff_secs: u64 = 1;
         let channel_name = format!("chatrooms.{chatroom_id}.v2");
+        let mut cached_creds: Option<(String, String)> = None;
+
+        let emit = |ev: ChatEvent| -> bool {
+            let ok = tx.send(ev).is_ok();
+            if ok {
+                on_event();
+            }
+            ok
+        };
 
         loop {
             if tx.is_closed() {
                 break;
             }
 
-            let (app_key, cluster) = negotiate_pusher_credentials(channel_id).await;
+            let (app_key, cluster) = match &cached_creds {
+                Some(c) => c.clone(),
+                None => {
+                    let creds = negotiate_pusher_credentials(channel_id).await;
+                    cached_creds = Some(creds.clone());
+                    creds
+                }
+            };
             let ws_url = format!(
                 "wss://ws-{cluster}.pusher.com/app/{app_key}?protocol=7&client=js&version=8.4.0-rc2&flash=false"
             );
             debug!("Connecting to Kick Pusher chat: {ws_url} (chatroom {chatroom_id})");
 
             let ws_stream = match tokio::time::timeout(
-                Duration::from_secs(12),
+                Duration::from_secs(10),
                 connect_async(&ws_url),
             )
             .await
@@ -63,30 +96,27 @@ pub fn spawn_chat_listener(
                 Ok(Ok((stream, _))) => stream,
                 Ok(Err(err)) => {
                     warn!("Kick chat connect error: {err}");
-                    if tx
-                        .send(ChatEvent::Disconnected(format!(
-                            "Reconectando ({backoff_secs}s)..."
-                        )))
-                        .is_err()
-                    {
+                    // Force fresh credential negotiation on next attempt in case key rotated
+                    cached_creds = None;
+                    if !emit(ChatEvent::Disconnected(format!(
+                        "Reconectando ({backoff_secs}s)..."
+                    ))) {
                         break;
                     }
                     tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-                    backoff_secs = (backoff_secs * 2).min(15);
+                    backoff_secs = (backoff_secs * 2).min(10);
                     continue;
                 }
                 Err(_) => {
                     warn!("Kick chat connect timeout");
-                    if tx
-                        .send(ChatEvent::Disconnected(format!(
-                            "Timeout, reintentando ({backoff_secs}s)..."
-                        )))
-                        .is_err()
-                    {
+                    cached_creds = None;
+                    if !emit(ChatEvent::Disconnected(format!(
+                        "Timeout, reintentando ({backoff_secs}s)..."
+                    ))) {
                         break;
                     }
                     tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-                    backoff_secs = (backoff_secs * 2).min(15);
+                    backoff_secs = (backoff_secs * 2).min(10);
                     continue;
                 }
             };
@@ -95,20 +125,19 @@ pub fn spawn_chat_listener(
             let mut subscribed = false;
             let mut awaiting_pong = false;
 
-            // Pusher keepalive: if no frame arrives for 25s, send pusher:ping and wait 15s for pong.
-            // This catches silent zombie/half-open TCP connections that never emit an Err/Close.
+            // Tight Pusher keepalive: 12s idle -> pusher:ping -> 6s pong timeout (<= 18s total).
             loop {
                 let timeout_dur = if awaiting_pong {
-                    Duration::from_secs(15)
+                    Duration::from_secs(KEEPALIVE_PONG_TIMEOUT_SECS)
                 } else {
-                    Duration::from_secs(25)
+                    Duration::from_secs(KEEPALIVE_IDLE_SECS)
                 };
 
                 tokio::select! {
                     biased;
                     frame_opt = read.next() => {
                         let Some(frame) = frame_opt else {
-                            let _ = tx.send(ChatEvent::Disconnected("Reconectando...".into()));
+                            let _ = emit(ChatEvent::Disconnected("Reconectando...".into()));
                             break;
                         };
                         awaiting_pong = false;
@@ -132,25 +161,30 @@ pub fn spawn_chat_listener(
                                         .await
                                     {
                                         warn!("Error subscribing to chat: {err}");
-                                        let _ = tx.send(ChatEvent::Disconnected("Reconectando...".into()));
+                                        let _ = emit(ChatEvent::Disconnected("Reconectando...".into()));
                                         break;
                                     }
                                     subscribed = true;
+                                    continue;
+                                }
+
+                                if env.event == "pusher_internal:subscription_succeeded" {
                                     backoff_secs = 1;
-                                    if tx.send(ChatEvent::Connected).is_err() {
+                                    if !emit(ChatEvent::Connected) {
                                         return;
                                     }
                                     continue;
                                 }
 
-                                if env.event == "pusher:error" {
+                                if env.event == "pusher:error" || env.event == "pusher:subscription_error" {
                                     let msg = env
                                         .data
                                         .get("message")
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("Error de Pusher");
-                                    warn!("Pusher error: {msg}");
-                                    let _ = tx.send(ChatEvent::Disconnected(format!(
+                                    warn!("Pusher error ({}): {msg}", env.event);
+                                    cached_creds = None;
+                                    let _ = emit(ChatEvent::Disconnected(format!(
                                         "{msg} — reconectando..."
                                     )));
                                     break;
@@ -179,7 +213,7 @@ pub fn spawn_chat_listener(
                                         color: parsed.sender.identity.and_then(|i| i.color),
                                         content: parsed.content,
                                     };
-                                    if tx.send(ChatEvent::Message(msg)).is_err() {
+                                    if !emit(ChatEvent::Message(msg)) {
                                         return;
                                     }
                                 }
@@ -193,12 +227,12 @@ pub fn spawn_chat_listener(
                                     .filter(|r| !r.is_empty())
                                     .unwrap_or_else(|| "Reconectando...".into());
                                 warn!("Kick chat WS closed: {reason}");
-                                let _ = tx.send(ChatEvent::Disconnected(reason));
+                                let _ = emit(ChatEvent::Disconnected(reason));
                                 break;
                             }
                             Err(err) => {
                                 warn!("Kick chat WS error: {err}");
-                                let _ = tx.send(ChatEvent::Disconnected("Reconectando...".into()));
+                                let _ = emit(ChatEvent::Disconnected("Reconectando...".into()));
                                 break;
                             }
                             _ => {}
@@ -210,7 +244,7 @@ pub fn spawn_chat_listener(
                         }
                         if awaiting_pong {
                             warn!("Kick chat pong timeout — forcing reconnect");
-                            let _ = tx.send(ChatEvent::Disconnected("Reconectando...".into()));
+                            let _ = emit(ChatEvent::Disconnected("Reconectando...".into()));
                             break;
                         }
                         if write
@@ -218,7 +252,7 @@ pub fn spawn_chat_listener(
                             .await
                             .is_err()
                         {
-                            let _ = tx.send(ChatEvent::Disconnected("Reconectando...".into()));
+                            let _ = emit(ChatEvent::Disconnected("Reconectando...".into()));
                             break;
                         }
                         awaiting_pong = true;
@@ -230,9 +264,24 @@ pub fn spawn_chat_listener(
                 break;
             }
             tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-            backoff_secs = (backoff_secs * 2).min(15);
+            backoff_secs = (backoff_secs * 2).min(10);
         }
     })
+}
+
+fn negotiate_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(4))
+                .timeout(Duration::from_secs(6))
+                .pool_max_idle_per_host(2)
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                .build()
+                .ok()
+        })
+        .as_ref()
 }
 
 async fn negotiate_pusher_credentials(channel_id: Option<u64>) -> (String, String) {
@@ -249,10 +298,7 @@ async fn negotiate_pusher_credentials(channel_id: Option<u64>) -> (String, Strin
         }
     });
 
-    if let Ok(http) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .build()
+    if let Some(http) = negotiate_http_client()
         && let Ok(resp) = http.post(&url).json(&payload).send().await
         && resp.status().is_success()
         && let Ok(parsed) = resp.json::<RealtimeConnectionResponse>().await
@@ -342,4 +388,16 @@ struct KickSender {
 #[derive(Debug, Deserialize)]
 struct KickIdentity {
     color: Option<String>,
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    #[test]
+    fn c2_keepalive_detects_dead_socket_within_18_seconds() {
+        const { assert!(KEEPALIVE_IDLE_SECS <= 12) };
+        const { assert!(KEEPALIVE_PONG_TIMEOUT_SECS <= 6) };
+        const { assert!(KEEPALIVE_IDLE_SECS + KEEPALIVE_PONG_TIMEOUT_SECS <= 18) };
+    }
 }

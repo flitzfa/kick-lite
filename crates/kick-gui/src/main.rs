@@ -16,13 +16,13 @@ use eframe::egui::{
     ViewportCommand,
 };
 use kick_api::oauth::{
-    OAUTH_REDIRECT_URI, OAuthError, OAuthTokens, refresh_access_token, run_oauth_login,
+    OAUTH_REDIRECT_URI, OAuthError, OAuthTokens, refresh_access_token_fast, run_oauth_login,
     send_chat_message,
 };
 use kick_api::{ChannelInfo, KickClient, KickError, StreamQuality, normalize_slug, select_quality};
 use kick_chat::{
-    ChatEvent, ChatMessage, ChatSegment, EmoteInfo, EmoteSet, parse_message_segments,
-    spawn_chat_listener,
+    ChatEvent, ChatFeedReconciler, ChatMessage, ChatSegment, EmoteInfo, EmoteSet, ReconcileAction,
+    parse_message_segments, spawn_chat_listener_with_wakeup,
 };
 use player::{LowRamProfile, MpvIpc, MpvPlayer, RamMonitor, RamSnapshot};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -116,6 +116,7 @@ struct RenderedChatMessage {
     sender: String,
     color: Color32,
     segments: Vec<ChatSegment>,
+    pending: bool,
 }
 
 enum AppEvent {
@@ -125,7 +126,11 @@ enum AppEvent {
     PreviewLoaded(String, Option<(ChannelInfo, Option<ColorImage>)>),
     EmoteFetched(String, Option<DecodedEmote>),
     OAuthFinished(Result<OAuthTokens, String>),
-    ChatMessageSent(Result<Option<OAuthTokens>, String>, String),
+    ChatMessageSent {
+        local_id: u64,
+        raw_input: String,
+        result: Result<(Option<OAuthTokens>, Option<String>), String>,
+    },
     FollowedImported(Result<Vec<String>, String>),
     PlayerExited(Option<u32>),
 }
@@ -173,6 +178,7 @@ struct KickApp {
     chat_connected: bool,
     chat_status: String,
     chat_messages: VecDeque<RenderedChatMessage>,
+    chat_reconciler: ChatFeedReconciler,
     chat_autoscroll: bool,
     emote_set: EmoteSet,
     emote_cache: HashMap<String, UploadedEmote>,
@@ -292,6 +298,7 @@ impl KickApp {
             chat_connected: false,
             chat_status: "Sin chat".into(),
             chat_messages: VecDeque::with_capacity(MAX_CHAT_MESSAGES),
+            chat_reconciler: ChatFeedReconciler::new(MAX_CHAT_MESSAGES),
             chat_autoscroll: true,
             emote_set: EmoteSet::default(),
             emote_cache: HashMap::new(),
@@ -364,6 +371,7 @@ impl KickApp {
     fn reset_chat_state(&mut self) {
         self.disconnect_chat();
         self.chat_messages.clear();
+        self.chat_reconciler.clear();
         self.chat_status = "Sin chat".into();
         self.emote_picker_open = false;
         self.emote_picker_query.clear();
@@ -377,9 +385,11 @@ impl KickApp {
     fn connect_chat(&mut self, ctx: &egui::Context, channel_id: Option<u64>, chatroom_id: u64) {
         self.disconnect_chat();
         let (tx, rx) = mpsc::unbounded_channel();
-        // Spawn inside our Tokio runtime
+        // Wake up egui immediately whenever any Pusher ChatEvent arrives (< 1 ms latency)
+        let ctx_wake = ctx.clone();
+        let on_event: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx_wake.request_repaint());
         let _guard = self.rt.enter();
-        let handle = spawn_chat_listener(channel_id, chatroom_id, tx);
+        let handle = spawn_chat_listener_with_wakeup(channel_id, chatroom_id, tx, on_event);
         self.chat_rx = Some(rx);
         self.chat_task = Some(handle);
         self.chat_status = "Conectando...".into();
@@ -481,6 +491,25 @@ impl KickApp {
     }
 
     fn push_chat_message(&mut self, ctx: &egui::Context, msg: ChatMessage) {
+        let action = self
+            .chat_reconciler
+            .reconcile_incoming(&msg.id, &msg.sender, &msg.content);
+        match action {
+            ReconcileAction::IgnoreDuplicate => return,
+            ReconcileAction::UpdateInPlace(idx) => {
+                let segments = parse_message_segments(&msg.content, &self.emote_set);
+                self.queue_emote_downloads(ctx, &segments);
+                if let Some(existing) = self.chat_messages.get_mut(idx) {
+                    existing.sender = msg.sender;
+                    existing.color = theme::parse_hex_color(msg.color.as_deref());
+                    existing.segments = segments;
+                    existing.pending = false;
+                }
+                return;
+            }
+            ReconcileAction::Append => {}
+        }
+
         let segments = parse_message_segments(&msg.content, &self.emote_set);
         self.queue_emote_downloads(ctx, &segments);
 
@@ -491,6 +520,7 @@ impl KickApp {
             sender: msg.sender,
             color: theme::parse_hex_color(msg.color.as_deref()),
             segments,
+            pending: false,
         });
     }
 
@@ -916,6 +946,26 @@ impl KickApp {
         self.chat_send_error = None;
         self.chat_input.clear();
 
+        // Contract C1 (Instant Feedback): show optimistic local echo in < 16 ms
+        let sender_name = tokens
+            .username
+            .clone()
+            .unwrap_or_else(|| "vos".to_string());
+        let local_id = self
+            .chat_reconciler
+            .push_optimistic(sender_name.clone(), content.clone());
+        let optimistic_segs = parse_message_segments(&content, &self.emote_set);
+        self.queue_emote_downloads(ctx, &optimistic_segs);
+        if self.chat_messages.len() >= MAX_CHAT_MESSAGES {
+            self.chat_messages.pop_front();
+        }
+        self.chat_messages.push_back(RenderedChatMessage {
+            sender: sender_name,
+            color: theme::SPECTRAL_GREEN,
+            segments: optimistic_segs,
+            pending: true,
+        });
+
         let client_id = self.config.kick_client_id.clone();
         let client_secret = self.config.kick_client_secret.clone();
         let tx = self.event_tx.clone();
@@ -929,35 +979,52 @@ impl KickApp {
                 if current.is_expiring_soon()
                     && let Some(rt) = current.refresh_token.as_deref()
                 {
-                    let refreshed = refresh_access_token(&client_id, &client_secret, rt)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let refreshed = refresh_access_token_fast(
+                        &client_id,
+                        &client_secret,
+                        rt,
+                        current.username.clone(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
                     current = refreshed.clone();
                     updated = Some(refreshed);
                 }
 
                 match send_chat_message(&current.access_token, broadcaster_user_id, &content).await
                 {
-                    Ok(()) => Ok(updated),
+                    Ok(msg_id) => Ok((updated, msg_id)),
                     Err(OAuthError::Unauthorized) => {
-                        let rt = current
-                            .refresh_token
-                            .as_deref()
-                            .ok_or_else(|| "Sesión expirada. Volvé a iniciar sesión en [SYS].".to_string())?;
-                        let refreshed = refresh_access_token(&client_id, &client_secret, rt)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        send_chat_message(&refreshed.access_token, broadcaster_user_id, &content)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        Ok(Some(refreshed))
+                        let rt = current.refresh_token.as_deref().ok_or_else(|| {
+                            "Sesión expirada. Volvé a iniciar sesión en [SYS].".to_string()
+                        })?;
+                        let refreshed = refresh_access_token_fast(
+                            &client_id,
+                            &client_secret,
+                            rt,
+                            current.username.clone(),
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                        let msg_id = send_chat_message(
+                            &refreshed.access_token,
+                            broadcaster_user_id,
+                            &content,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                        Ok((Some(refreshed), msg_id))
                     }
                     Err(e) => Err(e.to_string()),
                 }
             }
             .await;
 
-            let _ = tx.send(AppEvent::ChatMessageSent(res, content));
+            let _ = tx.send(AppEvent::ChatMessageSent {
+                local_id,
+                raw_input: raw_content,
+                result: res,
+            });
             ctx_clone.request_repaint();
         });
     }
@@ -1029,6 +1096,7 @@ impl KickApp {
                             self.emote_set = emote_set;
                             self.emote_picker_open = false;
                             self.chat_messages.clear();
+                            self.chat_reconciler.clear();
 
                             let channel_id = stream.info.channel_id;
                             let chatroom_id = stream.info.chatroom_id;
@@ -1142,18 +1210,34 @@ impl KickApp {
                         }
                     }
                 }
-                AppEvent::ChatMessageSent(res, original) => {
+                AppEvent::ChatMessageSent {
+                    local_id,
+                    raw_input,
+                    result,
+                } => {
                     self.chat_sending = false;
-                    match res {
-                        Ok(maybe_new_tokens) => {
+                    match result {
+                        Ok((maybe_new_tokens, server_msg_id)) => {
                             if let Some(t) = maybe_new_tokens {
                                 self.config.oauth_tokens = Some(t);
                                 self.config.save();
                             }
+                            if let Some(idx) =
+                                self.chat_reconciler.confirm_optimistic(local_id, server_msg_id)
+                                && let Some(rendered) = self.chat_messages.get_mut(idx)
+                            {
+                                rendered.pending = false;
+                            }
                             self.chat_send_error = None;
                         }
                         Err(e) => {
-                            self.chat_input = original;
+                            if let Some(idx) = self.chat_reconciler.rollback_optimistic(local_id)
+                                && idx < self.chat_messages.len()
+                            {
+                                self.chat_messages.remove(idx);
+                            }
+                            // Restore the exact raw user text (never expanded `[emote:ID:Name]`)
+                            self.chat_input = raw_input;
                             self.chat_send_error = Some(e);
                         }
                     }
@@ -2257,6 +2341,7 @@ impl KickApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if theme::hud_button(ui, "CLR", false).clicked() {
                             self.chat_messages.clear();
+                            self.chat_reconciler.clear();
                         }
                         ui.label(theme::mono(
                             format!("{:03}/{MAX_CHAT_MESSAGES}", self.chat_messages.len()),
@@ -2643,6 +2728,13 @@ impl KickApp {
                                                         }
                                                     }
                                                 }
+                                            }
+                                            if msg.pending {
+                                                ui.label(theme::mono(
+                                                    "...",
+                                                    10.0,
+                                                    theme::TEXT_MUTED,
+                                                ));
                                             }
                                         });
                                     });
